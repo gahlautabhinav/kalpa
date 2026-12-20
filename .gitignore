@@ -1,0 +1,19 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Kalpa local state & generated artifacts
+.kalpa/
+*.html
+kalpa-attestation*.json
+kalpa-pr*.md
+HANDOFF.md
+implementation_plan.md

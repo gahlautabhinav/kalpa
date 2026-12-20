@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import asyncio
+import uuid
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from kalpa.config import DEFAULT_TOML_TEMPLATE, KalpaConfig, load_config
+from kalpa.core.runner import EvalRunner
+from kalpa.diff.engine import diff_runs
+from kalpa.diff.merkle import create_attestation, verify_attestation
+from kalpa.models import CaseStatus, EvalRun, RunAttestation
+from kalpa.reporting.html_dashboard import generate_html_dashboard
+from kalpa.reporting.pr_comment import generate_pr_markdown
+from kalpa.reporting.terminal import (
+    render_credits_report,
+    render_diff_report,
+    render_run_report,
+)
+from kalpa.storage.database import KalpaDatabase
+
+app = typer.Typer(
+    name="kalpa",
+    help="Deterministic evaluation & regression gates for non-deterministic AI.",
+    no_args_is_help=True,
+)
+baseline_app = typer.Typer(help="Manage named baseline runs in local SQLite storage.")
+app.add_typer(baseline_app, name="baseline")
+
+console = Console()
+
+
+def _resolve_db(config: KalpaConfig | None = None) -> tuple[KalpaConfig, KalpaDatabase]:
+    cfg = config or load_config()
+    return cfg, KalpaDatabase(cfg.db_path)
+
+
+def _resolve_run(db: KalpaDatabase, ref: str | None, *, default_baseline: str = "main") -> EvalRun:
+    if ref is None:
+        run = db.get_latest_run()
+        if run is None:
+            raise typer.BadParameter("No evaluation runs found. Run 'kalpa run' first.")
+        return run
+    baseline_run = db.get_baseline_run(ref)
+    if baseline_run is not None:
+        return baseline_run
+    run = db.get_run(ref)
+    if run is None:
+        raise typer.BadParameter(f"Run or baseline '{ref}' not found.")
+    return run
+
+
+@app.command()
+def init(
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing kalpa.toml.")] = False,
+    with_config: Annotated[
+        bool, typer.Option("--with-config/--no-config", help="Write starter kalpa.toml.")
+    ] = True,
+) -> None:
+    """Initialize local .kalpa/ SQLite WAL workspace and optional kalpa.toml."""
+    cwd = Path.cwd()
+    kalpa_dir = cwd / ".kalpa"
+    kalpa_dir.mkdir(parents=True, exist_ok=True)
+    db_path = kalpa_dir / "state.db"
+    db = KalpaDatabase(db_path)
+    pragmas = db.get_pragmas()
+
+    toml_path = cwd / "kalpa.toml"
+    wrote_toml = False
+    if with_config and (not toml_path.exists() or force):
+        toml_path.write_text(DEFAULT_TOML_TEMPLATE, encoding="utf-8")
+        wrote_toml = True
+
+    console.print(
+        Panel(
+            f"Workspace initialized at [cyan]{kalpa_dir}[/cyan]\n"
+            f"SQLite DB: [cyan]{db_path}[/cyan] (journal_mode={pragmas['journal_mode']})\n"
+            f"Config: {'wrote kalpa.toml' if wrote_toml else 'kept existing / skipped'}",
+            title="Kalpa Initialized",
+            border_style="green",
+        )
+    )
+
+
+@app.command()
+def run(
+    target: Annotated[
+        Path,
+        typer.Argument(help="Test file or directory containing @eval_test suites."),
+    ] = Path("."),
+    model: Annotated[
+        str | None, typer.Option("--model", "-m", help="Override candidate model URI.")
+    ] = None,
+    judge_fast: Annotated[
+        str | None, typer.Option("--judge-fast", help="Override Tier 2 fast judge model.")
+    ] = None,
+    judge_heavy: Annotated[
+        str | None, typer.Option("--judge-heavy", help="Override Tier 3 heavy judge model.")
+    ] = None,
+    offpeak: Annotated[
+        bool | None,
+        typer.Option("--offpeak/--peak", help="Force off-peak (0.5x) or peak (1.0x) rate."),
+    ] = None,
+    cache: Annotated[
+        bool,
+        typer.Option("--cache/--no-cache", help="Enable or bypass SHA-256 content cache."),
+    ] = True,
+    concurrency: Annotated[
+        int | None, typer.Option("--concurrency", "-c", help="Max concurrent eval cases.")
+    ] = None,
+    tag: Annotated[
+        list[str] | None, typer.Option("--tag", "-t", help="Filter cases by tag.")
+    ] = None,
+    save_baseline: Annotated[
+        bool, typer.Option("--save-baseline", help="Bind this run as a named baseline.")
+    ] = False,
+    baseline_name: Annotated[
+        str, typer.Option("--baseline-name", help="Baseline name when --save-baseline is set.")
+    ] = "main",
+    html: Annotated[
+        Path | None, typer.Option("--html", help="Write self-contained HTML dashboard.")
+    ] = None,
+    json_out: Annotated[
+        Path | None, typer.Option("--json-out", help="Write full EvalRun JSON file.")
+    ] = None,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Exit with code 1 if any test case fails or errors.")
+    ] = False,
+) -> None:
+    """Discover and execute @eval_test suites with tracing, caching, and 3-tier judging."""
+    cfg, db = _resolve_db()
+    runner = EvalRunner(config=cfg, db=db)
+
+    try:
+        eval_run = asyncio.run(
+            runner.run(
+                target,
+                model_override=model,
+                judge_fast_override=judge_fast,
+                judge_heavy_override=judge_heavy,
+                is_offpeak=offpeak,
+                cache_enabled=cache,
+                concurrency=concurrency,
+                tags=tag,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Error running evaluations:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    render_run_report(eval_run, console=console)
+
+    if save_baseline:
+        db.set_baseline(baseline_name, eval_run.run_id)
+        console.print(
+            f"[green]Saved baseline '[bold]{baseline_name}[/bold]' -> {eval_run.run_id}[/green]"
+        )
+
+    if html is not None:
+        html.write_text(generate_html_dashboard(eval_run), encoding="utf-8")
+        console.print(f"[cyan]HTML dashboard written to {html}[/cyan]")
+
+    if json_out is not None:
+        json_out.write_text(eval_run.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"[cyan]Run JSON written to {json_out}[/cyan]")
+
+    if strict and any(r.status != CaseStatus.PASSED for r in eval_run.results):
+        raise typer.Exit(code=1)
+
+
+@baseline_app.command("set")
+def baseline_set(
+    run_id: Annotated[str, typer.Argument(help="Run ID (or unique prefix) to set as baseline.")],
+    name: Annotated[str, typer.Option("--name", "-n", help="Baseline name.")] = "main",
+) -> None:
+    """Bind a named baseline to an existing run ID."""
+    _cfg, db = _resolve_db()
+    run_obj = db.get_run(run_id)
+    if run_obj is None:
+        console.print(f"[red]Run '{run_id}' not found.[/red]")
+        raise typer.Exit(code=1)
+    db.set_baseline(name, run_obj.run_id)
+    console.print(f"[green]Baseline '{name}' bound to {run_obj.run_id} ({run_obj.model}).[/green]")
+
+
+@baseline_app.command("show")
+def baseline_show(
+    name: Annotated[str, typer.Option("--name", "-n", help="Baseline name.")] = "main",
+) -> None:
+    """Show the run currently bound to a named baseline."""
+    _cfg, db = _resolve_db()
+    run_obj = db.get_baseline_run(name)
+    if run_obj is None:
+        console.print(f"[yellow]No baseline named '{name}' is set.[/yellow]")
+        raise typer.Exit(code=1)
+    console.print(
+        f"Baseline [bold]{name}[/bold]: {run_obj.run_id} | model={run_obj.model} | "
+        f"pass_rate={run_obj.pass_rate:.1%} | merkle={run_obj.merkle_root[:16]}..."
+    )
+
+
+@baseline_app.command("list")
+def baseline_list() -> None:
+    """List all named baselines."""
+    _cfg, db = _resolve_db()
+    rows = db.list_baselines()
+    if not rows:
+        console.print("[yellow]No baselines configured yet.[/yellow]")
+        return
+    table = Table(title="Configured Baselines")
+    table.add_column("Name", style="cyan")
+    table.add_column("Run ID")
+    table.add_column("Model")
+    table.add_column("Branch")
+    table.add_column("Updated At", style="dim")
+    for row in rows:
+        table.add_row(
+            row["name"], row["run_id"], row["model"], row["git_branch"], row["updated_at"]
+        )
+    console.print(table)
+
+
+@app.command()
+def diff(
+    baseline_ref: Annotated[
+        str | None,
+        typer.Argument(help="Baseline name or run ID (defaults to configured baseline 'main')."),
+    ] = None,
+    candidate_ref: Annotated[
+        str | None,
+        typer.Argument(help="Candidate run ID (defaults to latest run)."),
+    ] = None,
+    ci: Annotated[
+        bool, typer.Option("--ci", help="Exit with code 1 if the CI quality gate fails.")
+    ] = False,
+    markdown: Annotated[
+        Path | None, typer.Option("--markdown", help="Write GitHub PR Markdown report to path.")
+    ] = None,
+    html: Annotated[
+        Path | None, typer.Option("--html", help="Write interactive HTML diff dashboard to path.")
+    ] = None,
+) -> None:
+    """Compare baseline vs. candidate runs case-by-case and enforce CI regression gates."""
+    cfg, db = _resolve_db()
+    base_key = baseline_ref or cfg.default_baseline
+    base_run = db.get_baseline_run(base_key) or db.get_run(base_key)
+    if base_run is None:
+        console.print(
+            f"[red]Baseline '{base_key}' not found. Run with --save-baseline first.[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    cand_run = _resolve_run(db, candidate_ref)
+    run_diff = diff_runs(base_run, cand_run, gate_config=cfg.gate)
+    render_diff_report(run_diff, console=console)
+
+    if markdown is not None:
+        md_content = generate_pr_markdown(run_diff, candidate_run=cand_run)
+        markdown.write_text(md_content, encoding="utf-8")
+        console.print(f"[cyan]PR Markdown report written to {markdown}[/cyan]")
+
+    if html is not None:
+        html.write_text(generate_html_dashboard(cand_run, diff=run_diff), encoding="utf-8")
+        console.print(f"[cyan]HTML diff dashboard written to {html}[/cyan]")
+
+    if ci and not run_diff.gate_passed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def credits(
+    run_id: Annotated[
+        str | None, typer.Option("--run-id", help="Filter ledger entries by run ID.")
+    ] = None,
+    limit: Annotated[
+        int, typer.Option("--limit", "-n", help="Maximum ledger entries to display.")
+    ] = 100,
+) -> None:
+    """Display Peak vs. Off-Peak credit usage, cache hits, and unit-economics savings."""
+    _cfg, db = _resolve_db()
+    resolved_id: str | None = None
+    if run_id is not None:
+        run_obj = db.get_run(run_id)
+        resolved_id = run_obj.run_id if run_obj else run_id
+    entries = db.get_credit_ledger(run_id=resolved_id, limit=limit)
+    totals = db.get_credit_totals(run_id=resolved_id)
+    cache_stats = db.get_cache_stats()
+    render_credits_report(entries, totals, cache_stats, console=console)
+
+
+@app.command()
+def attest(
+    run_id: Annotated[
+        str | None, typer.Argument(help="Run ID to attest (defaults to latest run).")
+    ] = None,
+    out: Annotated[
+        Path | None, typer.Option("--out", "-o", help="Write RunAttestation JSON file.")
+    ] = None,
+    verify: Annotated[
+        Path | None, typer.Option("--verify", "-v", help="Verify an existing RunAttestation JSON.")
+    ] = None,
+) -> None:
+    """Generate or cryptographically verify a SHA-256 Merkle run attestation."""
+    _cfg, db = _resolve_db()
+
+    if verify is not None:
+        if not verify.exists():
+            console.print(f"[red]Attestation file not found: {verify}[/red]")
+            raise typer.Exit(code=1)
+        attestation = RunAttestation.model_validate_json(verify.read_text(encoding="utf-8"))
+        stored_run = db.get_run(attestation.run_id)
+        ok, errors = verify_attestation(attestation, run=stored_run)
+        if ok:
+            console.print(
+                Panel(
+                    f"[bold green]ATTESTATION VERIFIED[/bold green]\n"
+                    f"Run ID: {attestation.run_id}\n"
+                    f"Merkle Root: {attestation.merkle_root}\n"
+                    f"Leaves Verified: {attestation.leaf_count} (all inclusion proofs valid)\n"
+                    f"Run DB Cross-Check: {'matched stored run' if stored_run else 'standalone proof verified'}",
+                    title="Merkle Verification",
+                    border_style="green",
+                )
+            )
+            return
+        console.print(
+            Panel(
+                "[bold red]ATTESTATION VERIFICATION FAILED[/bold red]\n"
+                + "\n".join(f"- {err}" for err in errors),
+                title="Merkle Verification Failed",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(code=1)
+
+    target_run = _resolve_run(db, run_id)
+    attestation = create_attestation(target_run)
+    att_id = f"att_{uuid.uuid4().hex[:12]}"
+    db.save_attestation(att_id, attestation)
+
+    out_path = out or Path("kalpa-attestation.json")
+    out_path.write_text(attestation.model_dump_json(indent=2), encoding="utf-8")
+
+    console.print(
+        Panel(
+            f"[bold green]Merkle Attestation Generated[/bold green]\n"
+            f"Run ID: {attestation.run_id}\n"
+            f"Merkle Root: {attestation.merkle_root}\n"
+            f"Manifest SHA-256: {attestation.manifest_sha256}\n"
+            f"Leaves & Proofs: {attestation.leaf_count}\n"
+            f"Saved To: {out_path}",
+            title="Kalpa Attestation",
+            border_style="cyan",
+        )
+    )
+
+
+@app.command()
+def report(
+    run_id: Annotated[
+        str | None, typer.Argument(help="Run ID to render (defaults to latest run).")
+    ] = None,
+    diff_baseline: Annotated[
+        str | None,
+        typer.Option("--diff-baseline", help="Optional baseline name/run ID to embed diff."),
+    ] = None,
+    out: Annotated[
+        Path, typer.Option("--out", "-o", help="Output HTML file path.")
+    ] = Path("kalpa-dashboard.html"),
+) -> None:
+    """Generate a single-file interactive HTML telemetry dashboard for any run."""
+    _cfg, db = _resolve_db()
+    target_run = _resolve_run(db, run_id)
+    run_diff = None
+    if diff_baseline is not None:
+        base_run = _resolve_run(db, diff_baseline)
+        run_diff = diff_runs(base_run, target_run)
+    html_str = generate_html_dashboard(target_run, diff=run_diff)
+    out.write_text(html_str, encoding="utf-8")
+    console.print(f"[green]Interactive HTML dashboard written to {out}[/green]")

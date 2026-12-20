@@ -1,0 +1,75 @@
+name: Kalpa Eval & Regression Gate
+
+on:
+  pull_request:
+    branches: [main, master]
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  kalpa-eval-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install kalpa and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run unit and E2E test suite
+        run: pytest -v
+
+      - name: Run baseline evaluation (v1)
+        run: |
+          kalpa init
+          kalpa run examples/support_agent/test_support_agent.py \
+            --model mock://support-agent-v1 \
+            --save-baseline \
+            --baseline-name main
+
+      - name: Run candidate evaluation (off-peak simulation)
+        run: |
+          kalpa run examples/support_agent/test_support_agent.py \
+            --model "${{ vars.KALPA_CANDIDATE_MODEL || 'mock://support-agent-v1' }}" \
+            --offpeak \
+            --html kalpa-dashboard.html
+
+      - name: Generate Merkle run attestation
+        run: |
+          kalpa attest --out kalpa-attestation.json
+          kalpa attest --verify kalpa-attestation.json
+
+      - name: Enforce regression gate & generate PR Markdown report
+        id: diff_gate
+        run: |
+          kalpa diff main --ci --markdown kalpa-pr-comment.md --html kalpa-diff-dashboard.html
+
+      - name: Comment PR with Kalpa Regression Report
+        if: always() && github.event_name == 'pull_request' && hashFiles('kalpa-pr-comment.md') != ''
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: kalpa-eval-gate
+          path: kalpa-pr-comment.md
+
+      - name: Upload HTML Dashboard & Merkle Attestation Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kalpa-eval-artifacts
+          path: |
+            kalpa-dashboard.html
+            kalpa-diff-dashboard.html
+            kalpa-attestation.json
+            kalpa-pr-comment.md
+          if-no-files-found: ignore
