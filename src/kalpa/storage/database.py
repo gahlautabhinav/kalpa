@@ -90,18 +90,19 @@ class KalpaDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, init_wal: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        if init_wal:
+            conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, init_wal: bool = False) -> Iterator[sqlite3.Connection]:
         """Execute database statements inside an explicit transaction and close connection."""
-        conn = self._connect()
+        conn = self._connect(init_wal=init_wal)
         try:
             yield conn
             conn.commit()
@@ -112,7 +113,7 @@ class KalpaDatabase:
             conn.close()
 
     def _init_schema(self) -> None:
-        with self.transaction() as conn:
+        with self.transaction(init_wal=True) as conn:
             conn.executescript(SCHEMA_SQL)
             row = conn.execute(
                 "SELECT version FROM schema_migrations WHERE version = ?",
