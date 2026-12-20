@@ -22,6 +22,7 @@ from kalpa.reporting.terminal import (
     render_diff_report,
     render_run_report,
 )
+from kalpa.reporting.tui import launch_tui
 from kalpa.storage.database import KalpaDatabase
 
 app = typer.Typer(
@@ -383,3 +384,14 @@ def report(
     html_str = generate_html_dashboard(target_run, diff=run_diff)
     out.write_text(html_str, encoding="utf-8")
     console.print(f"[green]Interactive HTML dashboard written to {out}[/green]")
+
+
+@app.command()
+def tui(
+    run_id: Annotated[
+        str | None, typer.Argument(help="Optional run ID to preselect in the TUI.")
+    ] = None,
+) -> None:
+    """Launch an interactive keyboard-driven TUI to browse runs, spans, diffs, and credits."""
+    cfg, db = _resolve_db()
+    launch_tui(db=db, config=cfg, run_id=run_id)
