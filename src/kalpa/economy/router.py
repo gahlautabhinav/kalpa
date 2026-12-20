@@ -61,10 +61,10 @@ def _parse_judge_json(content: str) -> tuple[float, float, str]:
 
 
 def _extract_called_tools(spans: list[TraceSpan]) -> list[tuple[str, dict[str, Any]]]:
-    """Extract all tool calls recorded in spans (both tool spans and LLM tool_calls)."""
+    """Extract all step/tool calls recorded in spans (tool/retrieval/guardrail/custom and LLM tool_calls)."""
     called: list[tuple[str, dict[str, Any]]] = []
     for span in spans:
-        if span.kind.value in {"tool", "guardrail"}:
+        if span.kind.value in {"tool", "guardrail", "retrieval", "custom"}:
             called.append((span.name, span.inputs))
         for tc in span.attributes.get("tool_calls", []):
             if isinstance(tc, dict) and "name" in tc:

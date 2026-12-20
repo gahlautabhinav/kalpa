@@ -121,7 +121,9 @@ flowchart TB
 ```text
 kalpa/
 ├── pyproject.toml                       # Hatchling build, dependencies, mypy/ruff/pytest config
-├── .github/workflows/kalpa-ci.yml       # CI regression gate, PR Markdown comment & artifact upload
+├── .github/workflows/
+│   ├── kalpa-ci.yml                     # CI regression gate, PR Markdown comment & artifact upload
+│   └── release.yml                      # PyPI OIDC Trusted Publishing workflow on version tags
 ├── docs/assets/                         # Dashboard PNGs & TUI SVG screenshots
 ├── src/kalpa/
 │   ├── __init__.py                      # Public SDK exports: eval_test, trace_span, expect, EvalContext
@@ -135,8 +137,11 @@ kalpa/
 │   ├── core/                            # contextvars span tracer, fluent expect() DSL, async semaphore runner
 │   ├── diff/                            # Case-by-case diff engine & domain-separated SHA-256 Merkle proofs
 │   └── reporting/                       # Rich terminal reports, Textual TUI, PR Markdown, single-file HTML
-├── examples/support_agent/              # 3-step tool-calling refund agent + 12-case JSONL benchmark
-└── tests/                               # Database/cache, economy/router, tracer/DSL, diff/Merkle, CLI E2E, TUI tests
+├── examples/
+│   ├── support_agent/                   # 3-step tool-calling refund agent (12 cases)
+│   ├── rag_agent/                       # Groundedness & citation RAG agent (8 cases)
+│   └── sql_agent/                       # Read-only SQLite analytics & SQL-injection agent (8 cases)
+└── tests/                               # Database/cache, economy/router, tracer/DSL, diff/Merkle, CLI E2E, TUI & example tests
 ```
 
 ---
