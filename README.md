@@ -259,7 +259,7 @@ kalpa attest --verify kalpa-attestation.json
 kalpa tui
 ```
 
-> Tip: You can also invoke the CLI via `python -m kalpa` or `uvx kalpa`.
+> Tip: Once published on PyPI as `kalpa-eval`, you can install with `pip install kalpa-eval` or run `uvx --from kalpa-eval kalpa`, or invoke locally via `python -m kalpa`.
 
 ---
 

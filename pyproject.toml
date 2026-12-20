@@ -3,7 +3,7 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "kalpa"
+name = "kalpa-eval"
 version = "0.1.0"
 description = "Deterministic evaluation & regression gates for non-deterministic AI"
 readme = "README.md"
@@ -40,6 +40,11 @@ dev = [
 
 [project.scripts]
 kalpa = "kalpa.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/gahlautabhinav/kalpa"
+Repository = "https://github.com/gahlautabhinav/kalpa"
+Issues = "https://github.com/gahlautabhinav/kalpa/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kalpa"]
