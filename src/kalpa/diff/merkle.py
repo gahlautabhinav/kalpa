@@ -121,7 +121,7 @@ def verify_inclusion_proof(
 
 
 def _compute_manifest_sha256(attestation: RunAttestation) -> str:
-    manifest = {
+    manifest: dict[str, object] = {
         "schema_version": attestation.schema_version,
         "run_id": attestation.run_id,
         "merkle_root": attestation.merkle_root,
@@ -136,6 +136,10 @@ def _compute_manifest_sha256(attestation: RunAttestation) -> str:
         "economy": attestation.economy.model_dump(mode="json"),
         "created_at": attestation.created_at,
     }
+    if attestation.stats is not None:
+        manifest["stats"] = attestation.stats.model_dump(mode="json")
+    if attestation.calibration is not None:
+        manifest["calibration"] = attestation.calibration.model_dump(mode="json")
     return hashlib.sha256(_canonical_json_bytes(manifest)).hexdigest()
 
 
@@ -159,6 +163,8 @@ def create_attestation(run: EvalRun) -> RunAttestation:
         pass_rate=round(run.pass_rate, 6),
         avg_score=round(run.avg_score, 6),
         economy=run.economy,
+        stats=run.stats,
+        calibration=run.calibration,
     )
     attestation.manifest_sha256 = _compute_manifest_sha256(attestation)
     return attestation

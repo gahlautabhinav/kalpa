@@ -32,9 +32,31 @@ def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
 class TraceRecorder:
     """Task-local collector holding all spans emitted during one evaluation case."""
 
-    def __init__(self, trace_id: str | None = None) -> None:
+    def __init__(
+        self,
+        trace_id: str | None = None,
+        *,
+        span_overrides: dict[int, TraceSpan] | None = None,
+    ) -> None:
         self.trace_id = trace_id or uuid.uuid4().hex[:16]
         self._spans: list[TraceSpan] = []
+        self._span_overrides: dict[int, TraceSpan] = dict(span_overrides or {})
+        self._next_ordinal: int = 0
+
+    def next_span_ordinal(self) -> int:
+        """Reserve and return the next sequential span ordinal within this trace."""
+        idx = self._next_ordinal
+        self._next_ordinal += 1
+        return idx
+
+    def get_override(self, ordinal: int, expected_name: str | None = None) -> TraceSpan | None:
+        """Return a baseline TraceSpan override for ordinal if bisect splicing is active."""
+        ov = self._span_overrides.get(ordinal)
+        if ov is None:
+            return None
+        if expected_name is not None and ov.name != expected_name:
+            return None
+        return ov
 
     def add_span(self, span: TraceSpan) -> None:
         """Append a completed TraceSpan."""
@@ -59,9 +81,13 @@ def active_trace() -> TraceRecorder | None:
 
 
 @contextmanager
-def trace_session(trace_id: str | None = None) -> Iterator[TraceRecorder]:
+def trace_session(
+    trace_id: str | None = None,
+    *,
+    span_overrides: dict[int, TraceSpan] | None = None,
+) -> Iterator[TraceRecorder]:
     """Create an isolated TraceRecorder scope for the current async task."""
-    recorder = TraceRecorder(trace_id=trace_id)
+    recorder = TraceRecorder(trace_id=trace_id, span_overrides=span_overrides)
     tok_trace = _active_trace_var.set(recorder)
     tok_stack = _span_stack_var.set(())
     try:
@@ -192,7 +218,15 @@ def trace_span[**P, R](
             @functools.wraps(func)
             async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
                 inputs = _bind_call_inputs(func, args, kwargs)
+                rec = _active_trace_var.get()
                 with trace_span_ctx(span_name, kind=kind, inputs=inputs) as handle:
+                    if rec is not None:
+                        ordinal = rec.next_span_ordinal()
+                        override = rec.get_override(ordinal, span_name)
+                        if override is not None:
+                            handle.set_output(override.outputs)
+                            handle.set_attribute("bisect_spliced", True)
+                            return override.outputs
                     result = await func(*args, **kwargs)
                     handle.set_output(result)
                     return result
@@ -202,7 +236,15 @@ def trace_span[**P, R](
         @functools.wraps(func)
         def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
             inputs = _bind_call_inputs(func, args, kwargs)
+            rec = _active_trace_var.get()
             with trace_span_ctx(span_name, kind=kind, inputs=inputs) as handle:
+                if rec is not None:
+                    ordinal = rec.next_span_ordinal()
+                    override = rec.get_override(ordinal, span_name)
+                    if override is not None:
+                        handle.set_output(override.outputs)
+                        handle.set_attribute("bisect_spliced", True)
+                        return override.outputs  # type: ignore[no-any-return]
                 result = func(*args, **kwargs)
                 handle.set_output(result)
                 return result

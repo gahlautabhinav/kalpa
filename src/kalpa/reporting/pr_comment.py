@@ -29,6 +29,21 @@ def generate_pr_markdown(diff: RunDiff, candidate_run: EvalRun | None = None) ->
         "",
     ]
 
+    if diff.paired_stats is not None and diff.paired_stats.n_paired > 0:
+        ps = diff.paired_stats
+        corr_str = f"{ps.score_correlation:.3f}" if ps.score_correlation is not None else "n/a"
+        lines.extend(
+            [
+                "### Statistical Inference (Miller 95% Paired CI & McNemar)",
+                "",
+                f"- **Paired Cases:** `{ps.n_paired}` | **Mean Diff:** `{ps.mean_diff:+.4f}` | **95% CI:** `[{ps.ci95_low:+.4f}, {ps.ci95_high:+.4f}]`",
+                f"- **Two-sided p-value:** `{ps.p_value_two_sided:.4f}` | **McNemar p-value:** `{ps.mcnemar_p_value:.4f}` (`b={ps.mcnemar_b_01}, c={ps.mcnemar_c_10}`) | **Pearson r:** `{corr_str}`",
+            ]
+        )
+        if ps.power_warning:
+            lines.append(f"- ⚠️ **Power Diagnostic:** {ps.power_warning}")
+        lines.append("")
+
     if diff.gate_failures:
         lines.append("### Gate Violations")
         for failure in diff.gate_failures:
@@ -49,9 +64,21 @@ def generate_pr_markdown(diff: RunDiff, candidate_run: EvalRun | None = None) ->
                 f"| 3-Tier Judge Routing | T1: {econ.tier1_count} · T2: {econ.tier2_count} · T3: {econ.tier3_count} ({econ.escalations_count} escalated) |",
                 f"| Actual vs Naive Credits | {econ.actual_credits:.4f} vs {econ.naive_credits:.4f} |",
                 f"| **Total Cost Savings** | **{econ.saved_credits:.4f} credits ({econ.savings_pct:.1f}%)** |",
-                "",
             ]
         )
+        if candidate_run.stats is not None and candidate_run.stats.pass_hat_k is not None and candidate_run.stats.trials_per_case > 1:
+            lines.append(
+                f"| **Agent Consistency (`pass^{candidate_run.stats.trials_per_case}`)** | **{candidate_run.stats.pass_hat_k:.1%}** (`pass@{candidate_run.stats.trials_per_case}` = {candidate_run.stats.pass_at_k:.1%}) |"
+            )
+        if candidate_run.stats is not None and candidate_run.stats.adjusted_pass_rate is not None:
+            lines.append(
+                f"| **Doubly-Calibrated Pass (95% CI)** | **{candidate_run.stats.adjusted_pass_rate:.1%}** (`[{candidate_run.stats.adjusted_ci95_low:.1%}, {candidate_run.stats.adjusted_ci95_high:.1%}]`, judge var share `{candidate_run.stats.judge_variance_share_pct}%`) |"
+            )
+        if econ.adaptive_trials_saved > 0:
+            lines.append(
+                f"| **Adaptive SPRT Trials Saved** | **{econ.adaptive_trials_saved} rollouts** skipped early |"
+            )
+        lines.append("")
 
     lines.extend(
         [

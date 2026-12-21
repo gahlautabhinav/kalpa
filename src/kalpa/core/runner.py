@@ -16,13 +16,17 @@ from typing import Any
 
 from kalpa.config import KalpaConfig, load_config
 from kalpa.core.assertions import Expectation, assertion_session
+from kalpa.core.trace_analyzer import analyze_trace
 from kalpa.core.tracer import TraceRecorder, trace_session, trace_span_ctx
 from kalpa.diff.merkle import compute_merkle_root
+from kalpa.diff.statistics import compute_run_stats, pass_at_k, pass_hat_k
 from kalpa.economy.billing import CreditCalculator
 from kalpa.economy.cache import ContentAddressableCache
+from kalpa.economy.calibration import binomial_two_sided_ci
 from kalpa.economy.router import JudgeRouter
 from kalpa.models import (
     AssertionTier,
+    CalibrationCertificate,
     CaseResult,
     CaseStatus,
     CreditLedgerEntry,
@@ -32,6 +36,7 @@ from kalpa.models import (
     ModelResponse,
     SpanKind,
     TokenUsage,
+    ToolCall,
     TraceSpan,
     utc_now_iso,
 )
@@ -93,6 +98,8 @@ class EvalContext:
         billing: CreditCalculator,
         recorder: TraceRecorder,
         run_id: str,
+        trial_index: int = 0,
+        default_temperature: float = 0.0,
     ) -> None:
         self.case = case
         self.model = model
@@ -101,7 +108,10 @@ class EvalContext:
         self._billing = billing
         self._recorder = recorder
         self._run_id = run_id
+        self.trial_index = trial_index
+        self.default_temperature = default_temperature
         self.output: str = ""
+        self.state: dict[str, Any] = {}
         self.token_usage = TokenUsage()
         self.cache_hits: int = 0
         self.cache_misses: int = 0
@@ -118,6 +128,10 @@ class EvalContext:
         """Explicitly set the final output text evaluated by assertions."""
         self.output = output
 
+    def set_state(self, state: dict[str, Any]) -> None:
+        """Record final structured environment/DB state for state_match assertions."""
+        self.state = dict(state)
+
     def expect(self, target: Any = None) -> Expectation:
         """Create a fluent expectation scoped to this case."""
         return Expectation(target=self if target is None else target, case_input=self.case.input)
@@ -127,7 +141,7 @@ class EvalContext:
         messages: list[dict[str, Any]],
         *,
         model: str | None = None,
-        temperature: float = 0.0,
+        temperature: float | None = None,
         max_tokens: int = 1024,
         tools: list[dict[str, Any]] | None = None,
         response_format: dict[str, Any] | None = None,
@@ -135,19 +149,51 @@ class EvalContext:
     ) -> ModelResponse:
         """Invoke an LLM provider with SHA-256 caching, tracing, and credit accounting."""
         target_model = model or self.model
+        eff_temp = self.default_temperature if temperature is None else temperature
         cache_key = self._cache.make_model_key(
             model=target_model,
             messages=messages,
-            temperature=temperature,
+            temperature=eff_temp,
             tools=tools,
             response_format=response_format,
+            trial_index=self.trial_index,
         )
 
         with trace_span_ctx(
             span_name or f"llm:{target_model}",
             kind=SpanKind.LLM,
-            inputs={"model": target_model, "messages": messages, "temperature": temperature},
+            inputs={"model": target_model, "messages": messages, "temperature": eff_temp},
         ) as span:
+            sp_name = span_name or f"llm:{target_model}"
+            ordinal = self._recorder.next_span_ordinal()
+            override = self._recorder.get_override(ordinal)
+            if override is not None and (override.kind == SpanKind.LLM or override.name == sp_name):
+                tool_calls_raw = override.attributes.get("tool_calls") or []
+                restored_tools = [
+                    ToolCall.model_validate(tc) for tc in tool_calls_raw if isinstance(tc, dict)
+                ]
+                resp = ModelResponse(
+                    content=str(override.outputs or ""),
+                    model=str(override.attributes.get("model") or target_model),
+                    provider="bisect_splice",
+                    tool_calls=restored_tools,
+                    usage=override.token_usage or TokenUsage(),
+                    latency_ms=0.0,
+                    cache_hit=True,
+                )
+                span.set_attribute("bisect_spliced", True)
+                span.set_output(resp.content)
+                span.set_token_usage(resp.usage)
+                span.set_attribute("cache_hit", True)
+                span.set_attribute("model", resp.model)
+                if resp.tool_calls:
+                    span.set_attribute(
+                        "tool_calls",
+                        [tc.model_dump(mode="json") for tc in resp.tool_calls],
+                    )
+                self.output = resp.content
+                return resp
+
             cached = self._cache.get_model_response(cache_key)
             if cached is not None:
                 resp = cached
@@ -169,10 +215,11 @@ class EvalContext:
                 resp = await provider.complete(
                     messages,
                     model=target_model,
-                    temperature=temperature,
+                    temperature=eff_temp,
                     max_tokens=max_tokens,
                     tools=tools,
                     response_format=response_format,
+                    trial_index=self.trial_index,
                 )
                 actual, naive = self._billing.calculate_model_call(
                     target_model, resp.usage, cache_hit=False
@@ -372,6 +419,11 @@ class EvalRunner:
         cache_enabled: bool | None = None,
         concurrency: int | None = None,
         tags: list[str] | None = None,
+        trials: int = 1,
+        adaptive_trials: bool | None = None,
+        target_reliability: float | None = None,
+        case_temperature: float | None = None,
+        calibration: CalibrationCertificate | None = None,
     ) -> EvalRun:
         """Discover and execute evaluation tests, persisting the run and ledger."""
         effective_config = self.config.model_copy(deep=True)
@@ -383,6 +435,34 @@ class EvalRunner:
             effective_config.providers.judge_heavy_model = judge_heavy_override
         if cache_enabled is not None:
             effective_config.economy.cache_enabled = cache_enabled
+
+        n_trials = max(1, trials)
+        use_adaptive = (
+            effective_config.economy.adaptive_trials
+            if adaptive_trials is None
+            else adaptive_trials
+        )
+        eff_target_rel = (
+            effective_config.economy.target_reliability
+            if target_reliability is None
+            else target_reliability
+        )
+        if case_temperature is not None:
+            default_temp = case_temperature
+        else:
+            # Miller §3.3: avoid clamping to T=0 when sampling multi-trial stochastic agent runs
+            default_temp = 0.7 if n_trials > 1 else 0.0
+
+        cal_cert = calibration
+        if cal_cert is None:
+            cal_file = effective_config.db_path.parent / "calibration.json"
+            if cal_file.exists():
+                try:
+                    cal_cert = CalibrationCertificate.model_validate_json(
+                        cal_file.read_text(encoding="utf-8")
+                    )
+                except Exception:
+                    cal_cert = None
 
         tests = discover_eval_tests(target)
         if not tests:
@@ -419,20 +499,40 @@ class EvalRunner:
             self.db, enabled=effective_config.economy.cache_enabled
         )
         billing = CreditCalculator(effective_config.economy, is_offpeak=is_offpeak)
-        router = JudgeRouter(config=effective_config, cache=cache, billing=billing)
+        router = JudgeRouter(
+            config=effective_config,
+            cache=cache,
+            billing=billing,
+            confidence_override=cal_cert.threshold_lambda if cal_cert is not None else None,
+        )
         sem = asyncio.Semaphore(concurrency or effective_config.max_concurrency)
 
         all_ledger_entries: list[CreditLedgerEntry] = []
 
         async def _execute_item(item: _ExpandedWorkItem) -> tuple[CaseResult, list[CreditLedgerEntry]]:
             async with sem:
-                return await self._run_single_case(
+                if n_trials == 1:
+                    return await self._run_single_case(
+                        item=item,
+                        run_id=run_id,
+                        config=effective_config,
+                        cache=cache,
+                        billing=billing,
+                        router=router,
+                        trial_index=0,
+                        default_temperature=default_temp,
+                    )
+                return await self._run_multi_trial_case(
                     item=item,
                     run_id=run_id,
                     config=effective_config,
                     cache=cache,
                     billing=billing,
                     router=router,
+                    n_trials=n_trials,
+                    default_temperature=default_temp,
+                    adaptive=use_adaptive,
+                    target_reliability=eff_target_rel,
                 )
 
         pairs = await asyncio.gather(*(_execute_item(item) for item in work_items))
@@ -442,7 +542,10 @@ class EvalRunner:
             all_ledger_entries.extend(entries)
 
         finished_at = utc_now_iso()
-        economy = self._summarize_economy(results, billing=billing, cache=cache)
+        economy = self._summarize_economy(
+            results, billing=billing, cache=cache, planned_trials_per_case=n_trials
+        )
+        stats = compute_run_stats(results, calibration=cal_cert)
         git_commit, git_branch, git_dirty = _read_git_metadata(self.project_root)
 
         run_model = model_override or effective_config.providers.default_model
@@ -460,12 +563,201 @@ class EvalRunner:
             is_offpeak=billing.is_offpeak,
             results=results,
             economy=economy,
+            stats=stats,
+            calibration=cal_cert,
             merkle_root=compute_merkle_root(results),
         )
 
         self.db.save_run(eval_run)
         self.db.record_credit_entries(all_ledger_entries)
         return eval_run
+
+    async def replay_case_with_overrides(
+        self,
+        target: Path,
+        *,
+        case_id: str,
+        model_override: str | None = None,
+        span_overrides: dict[int, TraceSpan] | None = None,
+    ) -> CaseResult:
+        """Execute a single case in isolation with optional span outputs spliced (for kalpa bisect)."""
+        effective_config = self.config.model_copy(deep=True)
+        if model_override:
+            effective_config.providers.default_model = model_override
+
+        tests = discover_eval_tests(target)
+        matched_item: _ExpandedWorkItem | None = None
+        for t in tests:
+            item_model = model_override or t.meta.model or effective_config.providers.default_model
+            cases = (
+                load_dataset((t.file_path.parent / t.meta.dataset).resolve())
+                if t.meta.dataset
+                else [EvalCase(case_id=t.meta.name, name=t.meta.name)]
+            )
+            for c in cases:
+                if c.case_id == case_id:
+                    matched_item = _ExpandedWorkItem(test=t, case=c, model=item_model)
+                    break
+            if matched_item is not None:
+                break
+
+        if matched_item is None:
+            raise KeyError(f"Case '{case_id}' not found in {target}")
+
+        cache = ContentAddressableCache(self.db, enabled=effective_config.economy.cache_enabled)
+        billing = CreditCalculator(effective_config.economy)
+        router = JudgeRouter(config=effective_config, cache=cache, billing=billing)
+        res, _entries = await self._run_single_case(
+            item=matched_item,
+            run_id=f"bisect_{uuid.uuid4().hex[:8]}",
+            config=effective_config,
+            cache=cache,
+            billing=billing,
+            router=router,
+            trial_index=0,
+            default_temperature=0.0,
+            span_overrides=span_overrides,
+        )
+        return res
+
+    async def _run_multi_trial_case(
+        self,
+        *,
+        item: _ExpandedWorkItem,
+        run_id: str,
+        config: KalpaConfig,
+        cache: ContentAddressableCache,
+        billing: CreditCalculator,
+        router: JudgeRouter,
+        n_trials: int,
+        default_temperature: float,
+        adaptive: bool = False,
+        target_reliability: float = 0.999,
+    ) -> tuple[CaseResult, list[CreditLedgerEntry]]:
+        trial_pairs: list[tuple[CaseResult, list[CreditLedgerEntry]]] = []
+        early_stopped = False
+        stopping_reason: str | None = None
+
+        if not adaptive:
+            trial_pairs = await asyncio.gather(
+                *(
+                    self._run_single_case(
+                        item=item,
+                        run_id=run_id,
+                        config=config,
+                        cache=cache,
+                        billing=billing,
+                        router=router,
+                        trial_index=t_idx,
+                        default_temperature=default_temperature,
+                    )
+                    for t_idx in range(n_trials)
+                )
+            )
+        else:
+            alpha_per_look = 0.05 / max(1, n_trials)
+            for t_idx in range(n_trials):
+                pair = await self._run_single_case(
+                    item=item,
+                    run_id=run_id,
+                    config=config,
+                    cache=cache,
+                    billing=billing,
+                    router=router,
+                    trial_index=t_idx,
+                    default_temperature=default_temperature,
+                )
+                trial_pairs.append(pair)
+                m_run = len(trial_pairs)
+                passed_so_far = sum(1 for r, _ in trial_pairs if r.status == CaseStatus.PASSED)
+                if target_reliability >= 0.999:
+                    if passed_so_far < m_run and m_run < n_trials:
+                        early_stopped = True
+                        stopping_reason = (
+                            f"Strict pass^{n_trials} falsified on trial {m_run}/{n_trials} (pass^k=0.0); "
+                            f"saved {n_trials - m_run} rollouts"
+                        )
+                        break
+                elif m_run >= 2 and m_run < n_trials:
+                    low_p, high_p = binomial_two_sided_ci(
+                        m_run, passed_so_far, alpha_step=alpha_per_look
+                    )
+                    if high_p < target_reliability:
+                        early_stopped = True
+                        stopping_reason = (
+                            f"Sequential CI upper bound {high_p:.3f} < target {target_reliability:.3f} "
+                            f"at trial {m_run}/{n_trials}; saved {n_trials - m_run} rollouts"
+                        )
+                        break
+                    if low_p >= target_reliability:
+                        early_stopped = True
+                        stopping_reason = (
+                            f"Sequential CI lower bound {low_p:.3f} >= target {target_reliability:.3f} "
+                            f"at trial {m_run}/{n_trials}; saved {n_trials - m_run} rollouts"
+                        )
+                        break
+
+        trial_results = [p[0] for p in trial_pairs]
+        all_entries: list[CreditLedgerEntry] = []
+        for _res, entries in trial_pairs:
+            all_entries.extend(entries)
+
+        executed_trials = len(trial_results)
+        passed_cnt = sum(1 for r in trial_results if r.status == CaseStatus.PASSED)
+        has_error = any(r.status == CaseStatus.ERROR for r in trial_results)
+        p_hat_k = (
+            pass_hat_k(executed_trials, passed_cnt, executed_trials)
+            if not early_stopped or target_reliability >= 0.999
+            else round(passed_cnt / executed_trials, 6)
+        )
+        p_at_k = pass_at_k(executed_trials, passed_cnt, executed_trials)
+        trial_scores = [r.score for r in trial_results]
+        mean_score = round(sum(trial_scores) / len(trial_scores), 4)
+
+        primary = trial_results[-1]
+        for r in trial_results:
+            if r.status != CaseStatus.PASSED:
+                primary = r
+                break
+
+        if has_error and passed_cnt == 0:
+            status = CaseStatus.ERROR
+        elif target_reliability >= 0.999:
+            status = CaseStatus.PASSED if passed_cnt == executed_trials else CaseStatus.FAILED
+        else:
+            status = (
+                CaseStatus.PASSED
+                if (passed_cnt / executed_trials) >= target_reliability
+                else CaseStatus.FAILED
+            )
+        agg_usage = TokenUsage(
+            prompt_tokens=sum(r.token_usage.prompt_tokens for r in trial_results),
+            completion_tokens=sum(r.token_usage.completion_tokens for r in trial_results),
+            cached_tokens=sum(r.token_usage.cached_tokens for r in trial_results),
+            total_tokens=sum(r.token_usage.total_tokens for r in trial_results),
+            credits=round(sum(r.actual_credits for r in trial_results), 6),
+        )
+        return (
+            primary.model_copy(
+                update={
+                    "status": status,
+                    "score": mean_score,
+                    "token_usage": agg_usage,
+                    "duration_ms": round(sum(r.duration_ms for r in trial_results), 2),
+                    "cache_hits": sum(r.cache_hits for r in trial_results),
+                    "actual_credits": round(sum(r.actual_credits for r in trial_results), 6),
+                    "naive_credits": round(sum(r.naive_credits for r in trial_results), 6),
+                    "trials_total": executed_trials,
+                    "trials_passed": passed_cnt,
+                    "pass_hat_k": p_hat_k,
+                    "pass_at_k": p_at_k,
+                    "trial_scores": trial_scores,
+                    "early_stopped": early_stopped,
+                    "stopping_reason": stopping_reason,
+                }
+            ),
+            all_entries,
+        )
 
     async def _run_single_case(
         self,
@@ -476,12 +768,15 @@ class EvalRunner:
         cache: ContentAddressableCache,
         billing: CreditCalculator,
         router: JudgeRouter,
+        trial_index: int = 0,
+        default_temperature: float = 0.0,
+        span_overrides: dict[int, TraceSpan] | None = None,
     ) -> tuple[CaseResult, list[CreditLedgerEntry]]:
         case_start = time.perf_counter()
         error_msg: str | None = None
 
         with (
-            trace_session() as recorder,
+            trace_session(span_overrides=span_overrides) as recorder,
             assertion_session(case_input=item.case.input) as collector,
         ):
             ctx = EvalContext(
@@ -492,6 +787,8 @@ class EvalRunner:
                 billing=billing,
                 recorder=recorder,
                 run_id=run_id,
+                trial_index=trial_index,
+                default_temperature=default_temperature,
             )
             try:
                 sig = inspect.signature(item.test.func)
@@ -538,6 +835,11 @@ class EvalRunner:
 
         total_actual = round(ctx.actual_credits + assertion_actual_credits, 6)
         total_naive = round(ctx.naive_credits + assertion_naive_credits, 6)
+        allowed_tools_raw = item.case.metadata.get("allowed_tools")
+        allowed_tools = [str(x) for x in allowed_tools_raw] if isinstance(allowed_tools_raw, list) else None
+        trace_diags = analyze_trace(spans, allowed_tools=allowed_tools)
+        cluster_raw = item.case.metadata.get("cluster")
+        cluster_id = str(cluster_raw) if cluster_raw is not None else None
 
         if error_msg is not None:
             status = CaseStatus.ERROR
@@ -566,6 +868,13 @@ class EvalRunner:
                 naive_credits=total_naive,
                 tags=item.case.tags,
                 error=error_msg,
+                cluster_id=cluster_id,
+                trials_total=1,
+                trials_passed=1 if status == CaseStatus.PASSED else 0,
+                pass_hat_k=1.0 if status == CaseStatus.PASSED else 0.0,
+                pass_at_k=1.0 if status == CaseStatus.PASSED else 0.0,
+                trial_scores=[score],
+                trace_diagnostics=trace_diags,
             ),
             ledger_entries,
         )
@@ -576,11 +885,17 @@ class EvalRunner:
         *,
         billing: CreditCalculator,
         cache: ContentAddressableCache,
+        planned_trials_per_case: int = 1,
     ) -> EconomySummary:
         total = len(results)
         passed = sum(1 for r in results if r.status == CaseStatus.PASSED)
         failed = sum(1 for r in results if r.status == CaseStatus.FAILED)
         errors = sum(1 for r in results if r.status == CaseStatus.ERROR)
+        trials_saved = sum(
+            max(0, planned_trials_per_case - r.trials_total)
+            for r in results
+            if r.early_stopped
+        )
 
         tier1 = 0
         tier2 = 0
@@ -623,4 +938,5 @@ class EvalRunner:
             naive_credits=naive_credits,
             saved_credits=saved_credits,
             savings_pct=savings_pct,
+            adaptive_trials_saved=trials_saved,
         )

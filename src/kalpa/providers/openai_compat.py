@@ -55,6 +55,8 @@ class OpenAICompatProvider:
         max_tokens: int = 1024,
         tools: list[dict[str, Any]] | None = None,
         response_format: dict[str, Any] | None = None,
+        logprobs: bool = False,
+        top_logprobs: int | None = None,
         **kwargs: Any,
     ) -> ModelResponse:
         scheme, model_name = parse_model_uri(model)
@@ -99,6 +101,8 @@ class OpenAICompatProvider:
             max_tokens=max_tokens,
             tools=tools,
             response_format=response_format,
+            logprobs=logprobs,
+            top_logprobs=top_logprobs,
         )
 
     async def _request_with_retries(
@@ -146,6 +150,8 @@ class OpenAICompatProvider:
         max_tokens: int,
         tools: list[dict[str, Any]] | None,
         response_format: dict[str, Any] | None,
+        logprobs: bool = False,
+        top_logprobs: int | None = None,
     ) -> ModelResponse:
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key:
@@ -161,6 +167,10 @@ class OpenAICompatProvider:
             body["tools"] = tools
         if response_format:
             body["response_format"] = response_format
+        if logprobs:
+            body["logprobs"] = True
+            if top_logprobs is not None:
+                body["top_logprobs"] = top_logprobs
 
         start = time.perf_counter()
         data = await self._request_with_retries(
@@ -201,6 +211,20 @@ class OpenAICompatProvider:
         )
         total_tokens = int(usage_raw.get("total_tokens", prompt_tokens + completion_tokens))
 
+        parsed_logprobs: list[dict[str, float]] = []
+        raw_lp = (choices[0].get("logprobs") or {}) if isinstance(choices[0], dict) else {}
+        for tok_entry in raw_lp.get("content") or []:
+            if not isinstance(tok_entry, dict):
+                continue
+            dist: dict[str, float] = {}
+            for candidate in tok_entry.get("top_logprobs") or []:
+                if isinstance(candidate, dict) and "token" in candidate and "logprob" in candidate:
+                    import math
+
+                    dist[str(candidate["token"])] = round(math.exp(float(candidate["logprob"])), 6)
+            if dist:
+                parsed_logprobs.append(dist)
+
         return ModelResponse(
             content=content,
             model=full_model,
@@ -213,6 +237,7 @@ class OpenAICompatProvider:
                 total_tokens=total_tokens,
             ),
             latency_ms=round(latency_ms, 2),
+            logprobs=parsed_logprobs,
             raw=data,
         )
 

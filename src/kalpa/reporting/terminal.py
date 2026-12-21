@@ -85,6 +85,35 @@ def render_run_report(run: EvalRun, *, console: Console | None = None) -> None:
         f"{run.pass_rate:.1%} ({econ.passed_cases}/{econ.total_cases})",
         f"avg_score={run.avg_score:.3f}, failed={econ.failed_cases}, errors={econ.error_cases}",
     )
+    if run.stats is not None:
+        se_val = run.stats.se_clustered if run.stats.se_clustered is not None else run.stats.se_clt
+        se_tag = f"clustered ({run.stats.n_clusters} clusters)" if run.stats.se_clustered is not None else "CLT"
+        ci_details = f"95% CI [{run.stats.ci95_low:.3f}, {run.stats.ci95_high:.3f}] ({se_tag} SE={se_val:.4f})"
+        if run.stats.pass_hat_k is not None and run.stats.trials_per_case > 1:
+            ci_details += f" | pass^{run.stats.trials_per_case}={run.stats.pass_hat_k:.1%}"
+        econ_table.add_row("Statistical Precision", f"±{1.96 * se_val:.3f}", ci_details)
+        if run.stats.adjusted_pass_rate is not None and run.stats.adjusted_ci95_low is not None:
+            share_j = run.stats.judge_variance_share_pct or 0.0
+            share_s = round(max(0.0, 100.0 - share_j), 1)
+            econ_table.add_row(
+                "Doubly-Calibrated Pass",
+                f"{run.stats.adjusted_pass_rate:.1%}",
+                f"95% CI [{run.stats.adjusted_ci95_low:.1%}, {run.stats.adjusted_ci95_high:.1%}] "
+                f"(var: {share_s:.1f}% sampling / {share_j:.1f}% judge)",
+            )
+    if econ.adaptive_trials_saved > 0:
+        econ_table.add_row(
+            "Adaptive SPRT Savings",
+            f"{econ.adaptive_trials_saved} rollouts skipped",
+            "Early-stopped multi-trial cases",
+        )
+    if run.calibration is not None:
+        cal = run.calibration
+        econ_table.add_row(
+            "Conformal Calibration",
+            f"λ≥{cal.threshold_lambda:.2f}",
+            f"1-α={1.0 - cal.alpha:.0%} (δ={cal.delta:.2f}, UCB={cal.upper_risk_bound:.3f}, cov={cal.empirical_coverage:.1%})",
+        )
     econ_table.add_row(
         "SHA-256 Cache Hits",
         f"{econ.cache_hits} ({econ.cache_hit_rate:.1f}%)",
@@ -166,10 +195,15 @@ def render_run_report(run: EvalRun, *, console: Console | None = None) -> None:
     # Detailed failure/escalation diagnostics (all failing or escalated cases)
     for res in run.results:
         failed_asserts = [a for a in res.assertions if not a.passed]
-        if res.status != CaseStatus.PASSED or failed_asserts or res.error:
+        if res.status != CaseStatus.PASSED or failed_asserts or res.error or res.trace_diagnostics:
             diag = Text()
             if res.error:
                 diag.append(f"Error: {res.error}\n", style="bold red")
+            for td in res.trace_diagnostics:
+                diag.append(
+                    f"[TRAIL:{td.branch}/{td.category}] ({td.severity}) {td.span_name}: {td.detail}\n",
+                    style="yellow",
+                )
             for a in res.assertions:
                 badge = "[PASS]" if a.passed else "[FAIL]"
                 style = "green" if a.passed else "red"
@@ -201,6 +235,14 @@ def render_diff_report(diff: RunDiff, *, console: Console | None = None) -> None
     summary.append(
         f"Regressions: {diff.regressions_count} | Improvements: {diff.improvements_count}"
     )
+    if diff.paired_stats is not None and diff.paired_stats.n_paired > 0:
+        ps = diff.paired_stats
+        summary.append(
+            f"\nPaired Δ: {ps.mean_diff:+.3f} 95% CI [{ps.ci95_low:+.3f}, {ps.ci95_high:+.3f}] | "
+            f"p={ps.p_value_two_sided:.4f} | McNemar p={ps.mcnemar_p_value:.4f}"
+        )
+        if ps.power_warning:
+            summary.append(f"\n[Power Notice] {ps.power_warning}", style="yellow")
     if diff.gate_failures:
         summary.append("\nGate Violations:\n", style="bold red")
         for gf in diff.gate_failures:

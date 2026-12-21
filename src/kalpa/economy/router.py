@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import re
 import time
 import uuid
@@ -9,8 +11,10 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from kalpa.config import KalpaConfig
+from kalpa.core.trace_analyzer import analyze_trace
 from kalpa.economy.billing import CreditCalculator
 from kalpa.economy.cache import ContentAddressableCache
+from kalpa.economy.calibration import build_simulated_annotator_prompts
 from kalpa.models import (
     AssertionOutcome,
     AssertionTier,
@@ -34,10 +38,15 @@ class AssertionSpec(BaseModel):
     case_sensitive: bool = False
     case_input: Any = None
     force_tier: AssertionTier | None = None
+    actual_state: dict[str, Any] | None = None
+    objective: bool = False
+    use_poll: bool | None = None
+    symmetric_pairwise: bool | None = None
+    baseline_text: str | None = None
 
 
 def _parse_judge_json(content: str) -> tuple[float, float, str]:
-    """Parse structured JSON {score, confidence, reason} from a judge model output."""
+    """Parse structured JSON {evidence/reason, score, confidence} from a judge output."""
     cleaned = content.strip()
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
     if fence_match:
@@ -51,13 +60,99 @@ def _parse_judge_json(content: str) -> tuple[float, float, str]:
         parsed = json.loads(cleaned)
         score = float(parsed.get("score", 0.0))
         confidence = float(parsed.get("confidence", 0.85))
-        reason = str(parsed.get("reason", ""))
+        reason = str(parsed.get("evidence") or parsed.get("reason") or "")
         return max(0.0, min(1.0, score)), max(0.0, min(1.0, confidence)), reason
     except Exception:
         lower = content.lower()
         if "pass" in lower or "compliant" in lower:
             return 0.80, 0.55, f"Unstructured judge pass fallback: {content[:160]}"
         return 0.30, 0.50, f"Unstructured judge fallback: {content[:160]}"
+
+
+def _compute_geval_logprob_score(logprobs: list[dict[str, float]]) -> tuple[float | None, float | None]:
+    """Compute continuous G-Eval expected score from integer rating token probabilities (arXiv:2303.16634 Eq. 1)."""
+    if not logprobs:
+        return None, None
+    anchors_5 = {"1", "2", "3", "4", "5"}
+    for dist in logprobs:
+        probs_5 = {int(k): float(v) for k, v in dist.items() if k.strip() in anchors_5 and float(v) > 0}
+        mass = sum(probs_5.values())
+        if mass >= 0.25:
+            norm = {k: v / mass for k, v in probs_5.items()}
+            expected_5 = sum(k * p for k, p in norm.items())
+            normalized = max(0.0, min(1.0, (expected_5 - 1.0) / 4.0))
+            entropy = -sum(p * math.log(p) for p in norm.values() if p > 0)
+            max_ent = math.log(5.0)
+            conf = max(0.0, min(1.0, 1.0 - (entropy / max_ent)))
+            return round(normalized, 4), round(conf, 4)
+    return None, None
+
+
+def _validate_json_schema(instance: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
+    """Validate an instance against a standard JSON Schema AST subset (type/required/properties/enum/bounds)."""
+    errors: list[str] = []
+    expected_type = schema.get("type")
+    if expected_type is not None:
+        type_ok = (
+            (expected_type == "object" and isinstance(instance, dict))
+            or (expected_type == "array" and isinstance(instance, list))
+            or (expected_type == "string" and isinstance(instance, str))
+            or (expected_type == "integer" and isinstance(instance, int) and not isinstance(instance, bool))
+            or (expected_type == "number" and isinstance(instance, (int, float)) and not isinstance(instance, bool))
+            or (expected_type == "boolean" and isinstance(instance, bool))
+            or (expected_type == "null" and instance is None)
+        )
+        if not type_ok:
+            errors.append(f"{path}: expected type '{expected_type}', got {type(instance).__name__}")
+            return errors
+
+    if "enum" in schema and instance not in schema["enum"]:
+        errors.append(f"{path}: value {instance!r} not in enum {schema['enum']}")
+
+    if isinstance(instance, str) and "minLength" in schema and len(instance) < int(schema["minLength"]):
+        errors.append(f"{path}: length {len(instance)} < minLength {schema['minLength']}")
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < float(schema["minimum"]):
+            errors.append(f"{path}: {instance} < minimum {schema['minimum']}")
+        if "maximum" in schema and instance > float(schema["maximum"]):
+            errors.append(f"{path}: {instance} > maximum {schema['maximum']}")
+
+    if isinstance(instance, dict):
+        for req_key in schema.get("required") or []:
+            if req_key not in instance:
+                errors.append(f"{path}: missing required key '{req_key}'")
+        props = schema.get("properties") or {}
+        for prop_key, prop_schema in props.items():
+            if prop_key in instance and isinstance(prop_schema, dict):
+                errors.extend(_validate_json_schema(instance[prop_key], prop_schema, f"{path}.{prop_key}"))
+
+    if isinstance(instance, list) and isinstance(schema.get("items"), dict):
+        for idx, item in enumerate(instance):
+            errors.extend(_validate_json_schema(item, schema["items"], f"{path}[{idx}]"))
+
+    return errors
+
+
+def _match_state_dict(actual: dict[str, Any], expected: dict[str, Any], *, exact: bool = False) -> tuple[bool, str]:
+    """Compare final DB/agent state dicts (Tau-bench DB-state check)."""
+    if exact:
+        if actual == expected:
+            return True, "Final state matches expected DB snapshot exactly"
+        return False, f"Exact state mismatch: expected {expected}, got {actual}"
+    missing_or_diff: list[str] = []
+    for k, v in expected.items():
+        if k not in actual:
+            missing_or_diff.append(f"missing key '{k}'")
+        elif isinstance(v, dict) and isinstance(actual[k], dict):
+            sub_ok, sub_msg = _match_state_dict(actual[k], v, exact=False)
+            if not sub_ok:
+                missing_or_diff.append(f"{k}: {sub_msg}")
+        elif actual[k] != v:
+            missing_or_diff.append(f"{k}={actual[k]!r} (expected {v!r})")
+    if missing_or_diff:
+        return False, "State mismatch: " + "; ".join(missing_or_diff)
+    return True, "Final state contains all expected fields"
 
 
 def _extract_called_tools(spans: list[TraceSpan]) -> list[tuple[str, dict[str, Any]]]:
@@ -86,6 +181,8 @@ class JudgeRouter:
             "latency_under",
             "cost_under",
             "exact_match",
+            "state_match",
+            "trace_clean",
         }
     )
 
@@ -95,10 +192,12 @@ class JudgeRouter:
         config: KalpaConfig,
         cache: ContentAddressableCache,
         billing: CreditCalculator,
+        confidence_override: float | None = None,
     ) -> None:
         self.config = config
         self.cache = cache
         self.billing = billing
+        self.confidence_override = confidence_override
 
     async def evaluate(
         self,
@@ -183,20 +282,60 @@ class JudgeRouter:
             reason = f"Matched regex /{spec.expected}/" if passed else f"Did not match /{spec.expected}/"
 
         elif spec.kind == "json_schema":
-            required_keys = list(spec.expected or [])
             try:
                 parsed = json.loads(target)
                 actual = parsed
-                if isinstance(parsed, dict):
-                    missing = [k for k in required_keys if k not in parsed]
-                    passed = len(missing) == 0
-                    reason = "Valid JSON schema" if passed else f"Missing JSON keys: {missing}"
+                if isinstance(spec.expected, dict):
+                    schema_errs = _validate_json_schema(parsed, spec.expected)
+                    passed = len(schema_errs) == 0
+                    reason = (
+                        "Valid JSON Schema AST"
+                        if passed
+                        else "Schema errors: " + "; ".join(schema_errs[:5])
+                    )
                 else:
-                    passed = len(required_keys) == 0
-                    reason = "Valid JSON value" if passed else "Expected JSON object"
+                    required_keys = list(spec.expected or [])
+                    if isinstance(parsed, dict):
+                        missing = [k for k in required_keys if k not in parsed]
+                        passed = len(missing) == 0
+                        reason = "Valid JSON schema" if passed else f"Missing JSON keys: {missing}"
+                    else:
+                        passed = len(required_keys) == 0
+                        reason = "Valid JSON value" if passed else "Expected JSON object"
             except json.JSONDecodeError as exc:
                 passed = False
                 reason = f"Invalid JSON: {exc}"
+
+        elif spec.kind == "state_match":
+            cfg_exp = spec.expected if isinstance(spec.expected, dict) else {}
+            exp_state = cfg_exp.get("state") or {}
+            exact = bool(cfg_exp.get("exact", False))
+            act_state = spec.actual_state
+            if act_state is None:
+                try:
+                    maybe_json = json.loads(target)
+                    if isinstance(maybe_json, dict):
+                        act_state = maybe_json
+                except Exception:
+                    act_state = None
+            if not isinstance(act_state, dict):
+                passed = False
+                actual = act_state
+                reason = "No state dictionary available for state_match comparison"
+            else:
+                actual = act_state
+                passed, reason = _match_state_dict(act_state, exp_state, exact=exact)
+
+        elif spec.kind == "trace_clean":
+            allowed = (spec.expected or {}).get("allowed_tools") if isinstance(spec.expected, dict) else None
+            diags = analyze_trace(spans, allowed_tools=allowed)
+            actual = [f"{d.category}: {d.span_name}" for d in diags]
+            passed = len(diags) == 0
+            reason = (
+                "No TRAIL trace errors detected"
+                if passed
+                else f"Detected {len(diags)} TRAIL trace errors: " + "; ".join(actual[:4])
+            )
 
         elif spec.kind == "tool_called":
             expected_tool = str(spec.expected.get("name"))
@@ -265,15 +404,19 @@ class JudgeRouter:
         spec: AssertionSpec,
         case_output: str,
         run_id: str,
-    ) -> tuple[float, float, str, bool, float, float, CreditLedgerEntry]:
+        persona_instruction: str = "",
+        prompt_override: str | None = None,
+    ) -> tuple[float, float, str, bool, float, float, CreditLedgerEntry, float | None]:
         target_text = spec.target_text if spec.target_text is not None else case_output
         rubric = str(spec.expected)
+        eff_rubric = rubric if not persona_instruction else f"{rubric} | persona:{persona_instruction[:40]}"
+        eff_output = target_text if prompt_override is None else f"{target_text}::{prompt_override[:80]}"
         cache_key = self.cache.make_judge_key(
             judge_model=judge_model,
             assertion_kind=spec.kind,
-            rubric=rubric,
+            rubric=eff_rubric,
             case_input=spec.case_input,
-            output_text=target_text,
+            output_text=eff_output,
             context=spec.context,
             threshold=spec.threshold,
         )
@@ -293,6 +436,7 @@ class JudgeRouter:
                 naive_credits=saved_naive,
                 details={"assertion": spec.name, "kind": spec.kind, "cache_key": cache_key[:12]},
             )
+            lp = cached.get("logprob_score")
             return (
                 float(cached["score"]),
                 float(cached["confidence"]),
@@ -301,25 +445,52 @@ class JudgeRouter:
                 0.0,
                 saved_naive,
                 entry,
+                float(lp) if lp is not None else None,
             )
 
-        prompt = (
-            "You are a strict evaluation judge. Respond ONLY with JSON: "
-            '{"score": <0.0-1.0>, "confidence": <0.0-1.0>, "reason": "<brief explanation>"}.\n'
+        evidence_note = (
+            "Write concise step-by-step 'evidence' FIRST before assigning 'score' and 'confidence'."
+            if self.config.economy.evidence_first
+            else "Respond cleanly."
+        )
+        schema_prompt = (
+            '{"evidence": "<concise analysis first>", "score": <0.0-1.0>, "confidence": <0.0-1.0>}'
+            if self.config.economy.evidence_first
+            else '{"score": <0.0-1.0>, "confidence": <0.0-1.0>, "reason": "<brief explanation>"}'
+        )
+        prompt = prompt_override or (
+            f"You are a strict evaluation judge. {evidence_note} Respond ONLY with JSON: {schema_prompt}.\n"
             f"ASSERTION_KIND: {spec.kind}\n"
             f"RUBRIC: {rubric}\n"
             f"INPUT: {json.dumps(spec.case_input, ensure_ascii=False, default=str)}\n"
             f"CONTEXT: {spec.context}\n"
             f"RESPONSE: {target_text}"
         )
+        sys_msg = (
+            f"Return valid JSON with evidence, score, and confidence. {persona_instruction}".strip()
+        )
         messages = [
-            {"role": "system", "content": "Return valid JSON with score, confidence, and reason."},
+            {"role": "system", "content": sys_msg},
             {"role": "user", "content": prompt},
         ]
 
         provider = resolve_provider(judge_model, self.config)
-        resp = await provider.complete(messages, model=judge_model, temperature=0.0, max_tokens=256)
+        resp = await provider.complete(
+            messages,
+            model=judge_model,
+            temperature=0.0,
+            max_tokens=256,
+            logprobs=self.config.economy.use_logprobs,
+            top_logprobs=5 if self.config.economy.use_logprobs else None,
+        )
         score, confidence, reason = _parse_judge_json(resp.content)
+        lp_score, lp_conf = (
+            _compute_geval_logprob_score(resp.logprobs)
+            if self.config.economy.use_logprobs
+            else (None, None)
+        )
+        if lp_conf is not None and not persona_instruction:
+            confidence = round(0.5 * confidence + 0.5 * lp_conf, 4)
 
         actual_credits = self.billing.compute_tokens_cost(
             judge_model, resp.usage, apply_offpeak=True, ignore_cached_discount=False
@@ -343,6 +514,7 @@ class JudgeRouter:
                 "confidence": confidence,
                 "reason": reason,
                 "naive_credits": naive_credits,
+                "logprob_score": lp_score,
             },
             tokens_saved=resp.usage.total_tokens,
             credits_saved=naive_credits,
@@ -362,7 +534,103 @@ class JudgeRouter:
                 "tokens": resp.usage.total_tokens,
             },
         )
-        return score, confidence, reason, False, actual_credits, naive_credits, entry
+        return score, confidence, reason, False, actual_credits, naive_credits, entry, lp_score
+
+    async def _evaluate_atomic_groundedness(
+        self,
+        spec: AssertionSpec,
+        *,
+        run_id: str,
+        case_output: str,
+    ) -> tuple[AssertionOutcome, list[CreditLedgerEntry]]:
+        """FActScore/Ragas-style sentence decomposition: verify each sentence vs context and compute F=|V|/|S|."""
+        start = time.perf_counter()
+        target_text = (spec.target_text if spec.target_text is not None else case_output).strip()
+        raw_claims = [c.strip() for c in re.split(r"(?<=[.!?])\s+|\n+", target_text) if c.strip()]
+        if not raw_claims:
+            raw_claims = [target_text]
+
+        fast_model = self.config.providers.judge_fast_model
+
+        async def _check_claim(claim: str) -> tuple[bool, float, float, float, CreditLedgerEntry, bool]:
+            sub_spec = spec.model_copy(update={"target_text": claim, "kind": "groundedness"})
+            sc, _cf, _rs, hit, cr, nv, ent, _lp = await self._invoke_judge_model(
+                judge_model=fast_model,
+                spec=sub_spec,
+                case_output=case_output,
+                run_id=run_id,
+            )
+            return sc >= spec.threshold, sc, cr, nv, ent, hit
+
+        results = await asyncio.gather(*(_check_claim(c) for c in raw_claims))
+        supported = sum(1 for ok, *_ in results if ok)
+        faithfulness = round(supported / len(raw_claims), 4)
+        total_credits = round(sum(r[2] for r in results), 6)
+        naive_credits = round(max((r[3] for r in results), default=0.0), 6)
+        entries = [r[4] for r in results]
+        all_cached = all(r[5] for r in results)
+        elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        return (
+            AssertionOutcome(
+                assertion_id=spec.assertion_id,
+                name=spec.name,
+                kind=spec.kind,
+                passed=faithfulness >= spec.threshold,
+                score=faithfulness,
+                tier_used=AssertionTier.TIER2_FAST_JUDGE,
+                escalated=False,
+                cache_hit=all_cached,
+                expected={"claims": len(raw_claims), "threshold": spec.threshold},
+                actual=f"{supported}/{len(raw_claims)} claims supported",
+                reason=f"Atomic faithfulness {supported}/{len(raw_claims)} = {faithfulness:.2f}",
+                credits_used=total_credits,
+                naive_credits=naive_credits,
+                latency_ms=elapsed_ms,
+            ),
+            entries,
+        )
+
+    async def _invoke_poll_jury(
+        self,
+        *,
+        panel_models: list[str],
+        spec: AssertionSpec,
+        case_output: str,
+        run_id: str,
+    ) -> tuple[float, float, str, bool, float, float, list[CreditLedgerEntry], list[dict[str, Any]]]:
+        """Run a heterogeneous Panel of LLM Evaluators (PoLL, arXiv:2404.18796) concurrently."""
+        calls = await asyncio.gather(
+            *(
+                self._invoke_judge_model(
+                    judge_model=jm,
+                    spec=spec,
+                    case_output=case_output,
+                    run_id=run_id,
+                )
+                for jm in panel_models
+            )
+        )
+        scores = [c[0] for c in calls]
+        mean_score = round(sum(scores) / len(scores), 4)
+        votes_pass = sum(1 for s in scores if s >= spec.threshold)
+        agreement = max(votes_pass, len(scores) - votes_pass) / len(scores)
+        panel_votes = [
+            {
+                "model": jm,
+                "score": c[0],
+                "confidence": c[1],
+                "passed": c[0] >= spec.threshold,
+                "reason": c[2],
+                "logprob_score": c[7],
+            }
+            for jm, c in zip(panel_models, calls, strict=True)
+        ]
+        entries = [c[6] for c in calls]
+        total_credits = round(sum(c[4] for c in calls), 6)
+        naive_credits = round(max((c[5] for c in calls), default=0.0), 6)
+        all_cached = all(c[3] for c in calls)
+        reason = f"PoLL jury ({votes_pass}/{len(scores)} pass, avg={mean_score:.3f}): {calls[0][2]}"
+        return mean_score, agreement, reason, all_cached, total_credits, naive_credits, entries, panel_votes
 
     async def _evaluate_semantic(
         self,
@@ -371,19 +639,97 @@ class JudgeRouter:
         run_id: str,
         case_output: str,
     ) -> tuple[AssertionOutcome, list[CreditLedgerEntry]]:
+        if spec.kind == "groundedness_atomic":
+            return await self._evaluate_atomic_groundedness(
+                spec, run_id=run_id, case_output=case_output
+            )
+
         start = time.perf_counter()
         entries: list[CreditLedgerEntry] = []
         fast_model = self.config.providers.judge_fast_model
         heavy_model = self.config.providers.judge_heavy_model
+        econ = self.config.economy
+
+        # Task-aware Tier 3 target: JudgeBench reasoning model for objective checks vs PoLL/heavy
+        reasoning_model = self.config.providers.judge_reasoning_model
+        tier3_model = reasoning_model if (spec.objective and reasoning_model) else heavy_model
+        poll_models = list(self.config.providers.judge_poll_models)
+        use_poll = bool(
+            poll_models
+            and len(poll_models) >= 2
+            and not spec.objective
+            and (spec.use_poll if spec.use_poll is not None else econ.enable_poll_jury)
+        )
+
+        # Symmetric Pairwise BPC (FairEval / MT-Bench) when baseline_text provided
+        target_text = spec.target_text if spec.target_text is not None else case_output
+        use_bpc = bool(
+            spec.baseline_text is not None
+            and (spec.symmetric_pairwise if spec.symmetric_pairwise is not None else econ.symmetric_pairwise)
+        )
+        if use_bpc and spec.baseline_text is not None:
+            prompt_ab = (
+                f"Compare CANDIDATE A vs CANDIDATE B strictly under RUBRIC. Output JSON "
+                f'{{"evidence": "...", "score": <0.0-1.0 for A>, "confidence": <0-1>}}.\n'
+                f"RUBRIC: {spec.expected}\nINPUT: {spec.case_input}\n"
+                f"CANDIDATE A: {target_text}\nCANDIDATE B: {spec.baseline_text}"
+            )
+            prompt_ba = (
+                f"Compare CANDIDATE A vs CANDIDATE B strictly under RUBRIC. Output JSON "
+                f'{{"evidence": "...", "score": <0.0-1.0 for B>, "confidence": <0-1>}}.\n'
+                f"RUBRIC: {spec.expected}\nINPUT: {spec.case_input}\n"
+                f"CANDIDATE A: {spec.baseline_text}\nCANDIDATE B: {target_text}"
+            )
+            r1, r2 = await asyncio.gather(
+                self._invoke_judge_model(
+                    judge_model=fast_model, spec=spec, case_output=case_output, run_id=run_id, prompt_override=prompt_ab
+                ),
+                self._invoke_judge_model(
+                    judge_model=fast_model, spec=spec, case_output=case_output, run_id=run_id, prompt_override=prompt_ba
+                ),
+            )
+            entries.extend([r1[6], r2[6]])
+            avg_score = round(0.5 * (r1[0] + r2[0]), 4)
+            pos_flip = abs(r1[0] - r2[0]) >= 0.25
+            conf = round(0.5 * (r1[1] + r2[1]) * (0.75 if pos_flip else 1.0), 4)
+            reason = (
+                f"Symmetric BPC (AB={r1[0]:.2f}, BA={r2[0]:.2f}, conf={conf:.2f}, flip={pos_flip}): {r1[2]}"
+            )
+            elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            return (
+                AssertionOutcome(
+                    assertion_id=spec.assertion_id,
+                    name=spec.name,
+                    kind=spec.kind,
+                    passed=avg_score >= spec.threshold,
+                    score=avg_score,
+                    tier_used=AssertionTier.TIER2_FAST_JUDGE,
+                    escalated=False,
+                    cache_hit=r1[3] and r2[3],
+                    expected={"rubric": spec.expected, "threshold": spec.threshold},
+                    actual=avg_score,
+                    reason=reason,
+                    credits_used=round(r1[4] + r2[4], 6),
+                    naive_credits=max(r1[5], r2[5]),
+                    latency_ms=elapsed_ms,
+                    logprob_score=r1[7],
+                ),
+                entries,
+            )
 
         if spec.force_tier == AssertionTier.TIER3_HEAVY_JUDGE:
-            score, _conf, reason, hit, credits, naive, entry = await self._invoke_judge_model(
-                judge_model=heavy_model,
-                spec=spec,
-                case_output=case_output,
-                run_id=run_id,
-            )
-            entries.append(entry)
+            if use_poll:
+                score, _conf, reason, hit, credits, naive, p_entries, p_votes = await self._invoke_poll_jury(
+                    panel_models=poll_models, spec=spec, case_output=case_output, run_id=run_id
+                )
+                entries.extend(p_entries)
+                lp_val = None
+            else:
+                score, _conf, reason, hit, credits, naive, entry, lp_val = await self._invoke_judge_model(
+                    judge_model=tier3_model, spec=spec, case_output=case_output, run_id=run_id
+                )
+                entries.append(entry)
+                p_votes = []
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
             return (
                 AssertionOutcome(
@@ -401,24 +747,47 @@ class JudgeRouter:
                     credits_used=credits,
                     naive_credits=naive,
                     latency_ms=elapsed_ms,
+                    logprob_score=lp_val,
+                    panel_votes=p_votes,
                 ),
                 entries,
             )
 
-        # Step 1: Tier 2 Fast Judge
-        t2_score, t2_conf, t2_reason, t2_hit, t2_credits, t2_naive, t2_entry = (
-            await self._invoke_judge_model(
-                judge_model=fast_model,
-                spec=spec,
-                case_output=case_output,
-                run_id=run_id,
+        # Step 1: Tier 2 Fast Judge (with optional Simulated Annotators confidence)
+        if econ.simulated_annotators_n >= 2:
+            personas = build_simulated_annotator_prompts(econ.simulated_annotators_n)
+            ann_calls = await asyncio.gather(
+                *(
+                    self._invoke_judge_model(
+                        judge_model=fast_model,
+                        spec=spec,
+                        case_output=case_output,
+                        run_id=run_id,
+                        persona_instruction=f"[{pname}] {pinst}",
+                    )
+                    for pname, pinst in personas
+                )
             )
-        )
-        entries.append(t2_entry)
+            entries.extend([c[6] for c in ann_calls])
+            t2_score = round(sum(c[0] for c in ann_calls) / len(ann_calls), 4)
+            pass_votes = sum(1 for c in ann_calls if c[0] >= spec.threshold)
+            t2_conf = round(max(pass_votes, len(ann_calls) - pass_votes) / len(ann_calls), 4)
+            t2_reason = f"Simulated Annotators ({pass_votes}/{len(ann_calls)} pass): {ann_calls[0][2]}"
+            t2_hit = all(c[3] for c in ann_calls)
+            t2_credits = round(sum(c[4] for c in ann_calls), 6)
+            t2_naive = max(c[5] for c in ann_calls)
+            t2_lp = ann_calls[0][7]
+        else:
+            t2_score, t2_conf, t2_reason, t2_hit, t2_credits, t2_naive, t2_entry, t2_lp = (
+                await self._invoke_judge_model(
+                    judge_model=fast_model, spec=spec, case_output=case_output, run_id=run_id
+                )
+            )
+            entries.append(t2_entry)
 
-        econ = self.config.economy
+        conf_gate = self.confidence_override if self.confidence_override is not None else econ.confidence_threshold
         in_borderline_band = econ.borderline_low <= t2_score <= econ.borderline_high
-        low_confidence = t2_conf < econ.confidence_threshold
+        low_confidence = t2_conf < conf_gate
 
         if not in_borderline_band and not low_confidence:
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
@@ -438,29 +807,37 @@ class JudgeRouter:
                     credits_used=t2_credits,
                     naive_credits=t2_naive,
                     latency_ms=elapsed_ms,
+                    logprob_score=t2_lp,
                 ),
                 entries,
             )
 
-        # Step 2: Borderline / Low-Confidence Escalation -> Tier 3 Heavy Judge
+        # Step 2: Borderline / Calibrated Selective Escalation -> Tier 3 (PoLL Jury OR Reasoning/Heavy Judge)
         reasons: list[str] = []
         if in_borderline_band:
             reasons.append(
                 f"score {t2_score:.2f} in borderline band [{econ.borderline_low:.2f}, {econ.borderline_high:.2f}]"
             )
         if low_confidence:
-            reasons.append(f"confidence {t2_conf:.2f} < {econ.confidence_threshold:.2f}")
+            reasons.append(f"confidence {t2_conf:.2f} < {conf_gate:.2f}")
         escalation_reason = "; ".join(reasons)
 
-        t3_score, _t3_conf, t3_reason, t3_hit, t3_credits, t3_naive, t3_entry = (
-            await self._invoke_judge_model(
-                judge_model=heavy_model,
-                spec=spec,
-                case_output=case_output,
-                run_id=run_id,
+        if use_poll:
+            t3_score, _t3_conf, t3_reason, t3_hit, t3_credits, t3_naive, p_entries, p_votes = (
+                await self._invoke_poll_jury(
+                    panel_models=poll_models, spec=spec, case_output=case_output, run_id=run_id
+                )
             )
-        )
-        entries.append(t3_entry)
+            entries.extend(p_entries)
+            t3_lp = None
+        else:
+            t3_score, _t3_conf, t3_reason, t3_hit, t3_credits, t3_naive, t3_entry, t3_lp = (
+                await self._invoke_judge_model(
+                    judge_model=tier3_model, spec=spec, case_output=case_output, run_id=run_id
+                )
+            )
+            entries.append(t3_entry)
+            p_votes = []
 
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
         total_credits = round(t2_credits + t3_credits, 6)
@@ -481,6 +858,8 @@ class JudgeRouter:
                 credits_used=total_credits,
                 naive_credits=max(t2_naive, t3_naive),
                 latency_ms=elapsed_ms,
+                logprob_score=t3_lp,
+                panel_votes=p_votes,
             ),
             entries,
         )

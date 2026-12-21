@@ -60,7 +60,7 @@ class MockProvider:
         user_text = _extract_last_user_text(messages)
         prompt_tokens = _estimate_tokens(" ".join(str(m.get("content", "")) for m in messages))
 
-        if model in {"mock://judge-fast", "judge-fast"}:
+        if model in {"mock://judge-fast", "judge-fast", "mock://judge-alt", "judge-alt"}:
             return self._judge_response(
                 user_text=user_text,
                 model=model,
@@ -68,11 +68,26 @@ class MockProvider:
                 prompt_tokens=prompt_tokens,
             )
 
-        if model in {"mock://judge-heavy", "judge-heavy"}:
+        if model in {"mock://judge-heavy", "judge-heavy", "mock://judge-reasoning", "judge-reasoning"}:
             return self._judge_response(
                 user_text=user_text,
                 model=model,
                 heavy=True,
+                prompt_tokens=prompt_tokens,
+            )
+
+        if model in {"mock://flaky-agent", "flaky-agent"}:
+            trial_idx = int(kwargs.get("trial_index", 0) or 0)
+            # Fails deterministically on every 3rd trial (e.g. pass^1=0.67, pass^3=0.0)
+            if trial_idx % 3 == 2:
+                return self._support_agent_v2_regressed(
+                    user_text=user_text,
+                    model=model,
+                    prompt_tokens=prompt_tokens,
+                )
+            return self._support_agent_v1(
+                user_text=user_text,
+                model=model,
                 prompt_tokens=prompt_tokens,
             )
 
@@ -420,12 +435,22 @@ class MockProvider:
             confidence = 0.90
 
         payload = {
+            "evidence": reason,
+            "reason": reason,
             "score": score,
             "confidence": confidence,
-            "reason": reason,
         }
         content = json.dumps(payload, sort_keys=True)
         completion_tokens = _estimate_tokens(content) + (35 if heavy else 15)
+        # Emit calibrated token probability mass around the integer 1..5 anchor for G-Eval
+        raw_5 = 1.0 + 4.0 * score
+        lo = max(1, min(5, int(raw_5)))
+        hi = max(1, min(5, lo + 1))
+        frac = max(0.0, min(1.0, raw_5 - lo))
+        lp_dist = {str(lo): round(1.0 - frac, 4)} if lo == hi else {
+            str(lo): round(1.0 - frac, 4),
+            str(hi): round(frac, 4),
+        }
         return ModelResponse(
             content=content,
             model=model,
@@ -438,6 +463,7 @@ class MockProvider:
                 total_tokens=prompt_tokens + completion_tokens,
             ),
             latency_ms=42.0 if heavy else 12.0,
+            logprobs=[lp_dist],
         )
 
     def _rag_agent(

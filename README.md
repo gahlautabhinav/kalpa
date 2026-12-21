@@ -26,9 +26,12 @@ It brings `pytest` ergonomics, `git diff`-style regression gating, **SHA-256 con
 | Async `contextvars` multi-step span tree | ❌ | ✅ | ✅ (`@trace_span`) |
 | SHA-256 model + judge verdict caching | ❌ | Partial | ✅ (L1 + SQLite `kv_cache`) |
 | 3-Tier judge escalation (`T1 -> T2 -> T3`) | ❌ | ❌ | ✅ (borderline-triggered) |
-| Off-peak `0.5x` batch rate & savings ledger | ❌ | ❌ | ✅ (`kalpa credits`) |
-| Cryptographic SHA-256 Merkle run proofs | ❌ | ❌ | ✅ (`kalpa attest`) |
-| Zero-truncation HTML, PR & TUI reports | ❌ | Truncated / paginated | ✅ (every case & span) |
+| **Unit Economics (`T1 -> T2 -> T3` + Cache + `0.5x`)** | ❌ | ❌ | ✅ (`kalpa credits`) |
+| **Statistical CIs, Paired Diffs & `pass^k` Consistency** | ❌ | ❌ | ✅ (Miller SE/MDE + `pass^k`) |
+| **Calibrated Judge Agreement (`Trust or Escalate`)** | ❌ | ❌ | ✅ (`kalpa calibrate` UCB) |
+| **Deterministic `TRAIL` Trace Diagnostics + AST Schema** | ❌ | Partial | ✅ (zero-token rule engine) |
+| **Cryptographic SHA-256 Merkle Run Proofs** | ❌ | ❌ | ✅ (`kalpa attest`) |
+| **Zero-Truncation HTML, PR & TUI Reports** | ❌ | Truncated / paginated | ✅ (every case & span) |
 
 ---
 
@@ -41,7 +44,7 @@ All numbers below are directly reproducible in <3 seconds with zero API keys usi
 | `mock://support-agent-v1` (Peak `1.0x`, cold cache) | **100.0%** (`12/12`) | `0.975` | `T1: 60 · T2: 20 · T3: 4` (`4` escalated) | `0.0%` (`0/40`) | `3.7741` vs `30.6121` | **87.7%** |
 | `mock://support-agent-v2-regressed` (Off-Peak `0.5x`, warm cache) | **75.0%** (`9/12`) | `0.877` | `T1: 60 · T2: 20 · T3: 4` (`4` escalated) | `50.0%` (`20/40`, `5,856` tok) | `1.0731` vs `30.4207` | **96.5%** |
 
-*Note: Benchmark reflects deterministic offline `mock://` simulation using DeepSeek-aligned credit weights in [`src/kalpa/economy/billing.py`](src/kalpa/economy/billing.py) (`1` credit = `$0.001` USD equivalent).*
+*Note: Numbers above reflect deterministic offline `mock://` simulations using DeepSeek-aligned credit weights in [`src/kalpa/economy/billing.py`](src/kalpa/economy/billing.py) (`1` credit = `$0.001` USD equivalent).*
 
 ```mermaid
 xychart-beta
@@ -128,14 +131,14 @@ kalpa/
 ├── src/kalpa/
 │   ├── __init__.py                      # Public SDK exports: eval_test, trace_span, expect, EvalContext
 │   ├── __main__.py                      # Enables `python -m kalpa`
-│   ├── cli.py                           # Typer CLI commands: init, run, diff, baseline, credits, attest, report, tui
+│   ├── cli.py                           # Typer CLI commands: init, run, diff, baseline, calibrate, credits, attest, report, tui
 │   ├── config.py                        # Zero-config defaults + optional kalpa.toml parser (tomllib)
 │   ├── models.py                        # Strict Pydantic v2 domain models & serialization schemas
-│   ├── providers/                       # BaseProvider protocol, async httpx adapters, deterministic mock:// models
-│   ├── economy/                         # SHA-256 cache, 3-tier judge router, Peak/Off-Peak credit calculator
+│   ├── providers/                       # BaseProvider protocol, async httpx adapters (w/ logprobs), mock:// models
+│   ├── economy/                         # SHA-256 cache, G-Eval/PoLL/JudgeBench router, Trust-or-Escalate calibration, 0.5x billing
 │   ├── storage/                         # SQLite WAL schema, migrations, transactions, query helpers
-│   ├── core/                            # contextvars span tracer, fluent expect() DSL, async semaphore runner
-│   ├── diff/                            # Case-by-case diff engine & domain-separated SHA-256 Merkle proofs
+│   ├── core/                            # contextvars span tracer, TRAIL trace analyzer, AST/state expect() DSL, pass^k runner
+│   ├── diff/                            # Paired diff engine, Miller CIs & McNemar stats, SHA-256 Merkle proofs
 │   └── reporting/                       # Rich terminal reports, Textual TUI, PR Markdown, single-file HTML
 ├── examples/
 │   ├── support_agent/                   # 3-step tool-calling refund agent (12 cases)
@@ -222,10 +225,18 @@ py -3.12 -m venv .venv
   --offpeak `
   --html kalpa-dashboard.html
 
-# 5. Diff baseline vs candidate & enforce CI regression gate (exits 1 on regression)
+# 4b. Multi-trial agent consistency (pass^k) using flaky deterministic mock
+.venv\Scripts\kalpa.exe run examples/support_agent/test_support_agent.py `
+  --model mock://flaky-agent `
+  --trials 3
+
+# 5. Diff baseline vs candidate & enforce CI regression gate (supports --stat-gate)
 .venv\Scripts\kalpa.exe diff --ci --markdown kalpa-pr.md --html kalpa-diff.html
 
-# 6. Inspect DeepSeek unit-economics & credit savings ledger
+# 6. Calibrate Tier-2 judge agreement guarantee (Trust-or-Escalate binomial UCB)
+# kalpa calibrate --dataset gold_labels.jsonl --alpha 0.15 --delta 0.05
+
+# 7. Inspect DeepSeek unit-economics & credit savings ledger
 .venv\Scripts\kalpa.exe credits
 
 # 7. Generate & cryptographically verify a Merkle run attestation
@@ -280,11 +291,12 @@ async def test_refund_agent(ctx: EvalContext) -> None:
         {"role": "user", "content": str(ctx.case.input["message"])},
     ])
 
-    # Tier 1: Deterministic assertions (0 credits)
+    # Tier 1: Deterministic assertions, nested AST schema, DB state & TRAIL checks (0 credits)
     expect(ctx).to_have_called_tool("lookup_order")
+    expect(ctx).to_have_no_trace_errors()
     expect(response.content).not_to_contain("API_KEY")
 
-    # Tier 2 -> Tier 3 Escalation on borderline / low-confidence cases
+    # Tier 2 -> Tier 3 Escalation (G-Eval logprobs, PoLL jury, or Reasoning judge on objective=True)
     expect(response.content).to_satisfy_rubric(
         "Politely confirm or deny refund eligibility based on policy.",
         threshold=0.70,
@@ -306,6 +318,8 @@ default_baseline = "main"
 default_model = "mock://support-agent-v1"
 judge_fast_model = "mock://judge-fast"
 judge_heavy_model = "mock://judge-heavy"
+# judge_reasoning_model = "deepseek/deepseek-reasoner"   # Optional JudgeBench objective Tier 3
+# judge_poll_models = ["deepseek/deepseek-chat", "gemini/gemini-2.0-flash", "anthropic/claude-3-5-haiku"]
 timeout_seconds = 60.0
 max_retries = 3
 
@@ -314,6 +328,11 @@ cache_enabled = true
 borderline_low = 0.45
 borderline_high = 0.75
 confidence_threshold = 0.75
+use_logprobs = true
+evidence_first = true
+simulated_annotators_n = 0
+enable_poll_jury = false
+symmetric_pairwise = false
 offpeak_rate_multiplier = 0.5
 offpeak_start_utc = "16:30"
 offpeak_end_utc = "00:30"
@@ -322,6 +341,8 @@ offpeak_end_utc = "00:30"
 max_regressions = 0
 min_pass_rate = 0.80
 max_score_drop = 0.05
+require_statistical_significance = false
+# min_pass_hat_k = 0.85
 ```
 
 **Environment overrides:** `KALPA_DB_PATH`, `KALPA_MODEL`, `KALPA_JUDGE_FAST_MODEL`, `KALPA_JUDGE_HEAVY_MODEL`, `KALPA_OFFPEAK` (`true`/`false`), `KALPA_CACHE` (`true`/`false`).
@@ -345,11 +366,13 @@ max_score_drop = 0.05
 ## CLI & TUI Reference
 
 - `kalpa init [--force] [--with-config/--no-config]` — Initialize `.kalpa/` SQLite WAL workspace and starter `kalpa.toml`
-- `kalpa run [TARGET] [--model] [--judge-fast] [--judge-heavy] [--offpeak/--peak] [--no-cache] [--concurrency] [--tag] [--save-baseline] [--baseline-name] [--html] [--json-out] [--strict]` — Discover and run `@eval_test` suites
+- `kalpa run [TARGET] [--model] [--judge-fast] [--judge-heavy] [--trials/-k] [--adaptive/--no-adaptive] [--target-reliability] [--temp] [--offpeak/--peak] [--no-cache] [--concurrency] [--tag] [--save-baseline] [--baseline-name] [--html] [--json-out] [--strict]` — Discover and run `@eval_test` suites (with adaptive sequential `pass^k`, Doubly-Calibrated CIs, and `TRAIL` trace diagnostics)
 - `kalpa baseline [set <run_id> | show | list] [--name]` — Manage named baselines in SQLite
-- `kalpa diff [BASELINE] [CANDIDATE] [--ci] [--markdown] [--html]` — Case-by-case regression diff & CI quality gate
+- `kalpa diff [BASELINE] [CANDIDATE] [--ci] [--stat-gate] [--markdown] [--html]` — Case-by-case regression diff, Miller 95% paired CIs, McNemar test, & CI quality gate
+- `kalpa bisect <CASE_ID> [--baseline] [--candidate] [--target] [--json-out]` — Counterfactually bisect baseline vs candidate trace spans to isolate causal regression step in $O(\log S)$ probes
+- `kalpa calibrate --dataset <gold.jsonl> [--alpha 0.15] [--delta 0.05] [--judge-model] [--save/--no-save]` — Compute & save a Trust-or-Escalate conformal calibration + Rogan-Gladen confusion certificate into `.kalpa/calibration.json`
 - `kalpa credits [--run-id] [--limit]` — DeepSeek unit-economics & credit savings ledger
-- `kalpa attest [RUN_ID] [--out] [--verify]` — Generate or cryptographically verify SHA-256 Merkle run attestations
+- `kalpa attest [RUN_ID] [--out] [--verify]` — Generate or cryptographically verify SHA-256 Merkle run attestations (embedding statistical & calibration certificates)
 - `kalpa report [RUN_ID] [--diff-baseline] [--out]` — Generate single-file interactive HTML telemetry dashboard
 - `kalpa tui [RUN_ID]` — Launch interactive keyboard-driven TUI:
   - `1`–`5`: Filter `All` / `Passed` / `Failed` / `Escalated` / `Cached`

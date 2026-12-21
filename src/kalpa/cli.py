@@ -12,8 +12,13 @@ from rich.table import Table
 
 from kalpa.config import DEFAULT_TOML_TEMPLATE, KalpaConfig, load_config
 from kalpa.core.runner import EvalRunner
+from kalpa.diff.bisect import bisect_runs_case
 from kalpa.diff.engine import diff_runs
 from kalpa.diff.merkle import create_attestation, verify_attestation
+from kalpa.economy.billing import CreditCalculator
+from kalpa.economy.cache import ContentAddressableCache
+from kalpa.economy.calibration import CalibrationSample, calibrate_selective_threshold
+from kalpa.economy.router import AssertionSpec, JudgeRouter
 from kalpa.models import CaseStatus, EvalRun, RunAttestation
 from kalpa.reporting.html_dashboard import generate_html_dashboard
 from kalpa.reporting.pr_comment import generate_pr_markdown
@@ -117,6 +122,23 @@ def run(
     tag: Annotated[
         list[str] | None, typer.Option("--tag", "-t", help="Filter cases by tag.")
     ] = None,
+    trials: Annotated[
+        int, typer.Option("--trials", "-k", help="Run k i.i.d. trials per case to measure pass^k.")
+    ] = 1,
+    adaptive: Annotated[
+        bool,
+        typer.Option(
+            "--adaptive/--no-adaptive",
+            help="Use anytime-valid early stopping across trials to save 50-75% multi-trial rollouts.",
+        ),
+    ] = False,
+    target_reliability: Annotated[
+        float | None,
+        typer.Option("--target-reliability", help="Target reliability threshold for adaptive sequential stopping."),
+    ] = None,
+    temp: Annotated[
+        float | None, typer.Option("--temp", help="Override case LLM sampling temperature.")
+    ] = None,
     save_baseline: Annotated[
         bool, typer.Option("--save-baseline", help="Bind this run as a named baseline.")
     ] = False,
@@ -148,6 +170,10 @@ def run(
                 cache_enabled=cache,
                 concurrency=concurrency,
                 tags=tag,
+                trials=trials,
+                adaptive_trials=adaptive,
+                target_reliability=target_reliability,
+                case_temperature=temp,
             )
         )
     except Exception as exc:
@@ -239,6 +265,13 @@ def diff(
     ci: Annotated[
         bool, typer.Option("--ci", help="Exit with code 1 if the CI quality gate fails.")
     ] = False,
+    stat_gate: Annotated[
+        bool,
+        typer.Option(
+            "--stat-gate",
+            help="Require statistical significance (Miller p < 0.05) before failing on score drop.",
+        ),
+    ] = False,
     markdown: Annotated[
         Path | None, typer.Option("--markdown", help="Write GitHub PR Markdown report to path.")
     ] = None,
@@ -257,6 +290,8 @@ def diff(
         raise typer.Exit(code=1)
 
     cand_run = _resolve_run(db, candidate_ref)
+    if stat_gate:
+        cfg.gate.require_statistical_significance = True
     run_diff = diff_runs(base_run, cand_run, gate_config=cfg.gate)
     render_diff_report(run_diff, console=console)
 
@@ -395,3 +430,150 @@ def tui(
     """Launch an interactive keyboard-driven TUI to browse runs, spans, diffs, and credits."""
     cfg, db = _resolve_db()
     launch_tui(db=db, config=cfg, run_id=run_id)
+
+
+@app.command()
+def calibrate(
+    dataset: Annotated[
+        Path,
+        typer.Option("--dataset", "-d", help="JSONL file with {input, output, rubric, gold_pass}."),
+    ],
+    alpha: Annotated[
+        float, typer.Option("--alpha", help="Target disagreement risk tolerance alpha (1-alpha min agreement).")
+    ] = 0.15,
+    delta: Annotated[
+        float, typer.Option("--delta", help="Confidence failure bound delta (1-delta guarantee).")
+    ] = 0.05,
+    judge_model: Annotated[
+        str | None, typer.Option("--judge-model", help="Judge model to calibrate (defaults to judge_fast_model).")
+    ] = None,
+    save: Annotated[
+        bool, typer.Option("--save/--no-save", help="Persist certificate to .kalpa/calibration.json.")
+    ] = True,
+) -> None:
+    """Calibrate Trust-or-Escalate (arXiv:2407.18370) selective threshold on gold labels."""
+    import json
+
+    if not dataset.exists():
+        console.print(f"[red]Calibration dataset not found: {dataset}[/red]")
+        raise typer.Exit(code=1)
+
+    cfg, db = _resolve_db()
+    target_judge = judge_model or cfg.providers.judge_fast_model
+    cache = ContentAddressableCache(db, enabled=cfg.economy.cache_enabled)
+    billing = CreditCalculator(cfg.economy)
+    router = JudgeRouter(config=cfg, cache=cache, billing=billing)
+
+    rows = [
+        json.loads(line)
+        for line in dataset.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    async def _score_all() -> list[CalibrationSample]:
+        samples: list[CalibrationSample] = []
+        for idx, row in enumerate(rows):
+            rubric = str(row.get("rubric") or row.get("expected") or "Evaluate correctness and policy compliance.")
+            out_txt = str(row.get("output") or "")
+            ctx_txt = str(row.get("context") or "")
+            gold_pass = bool(row.get("gold_pass", True))
+            threshold = float(row.get("threshold", 0.70))
+            spec = AssertionSpec(
+                name=f"cal_{idx}",
+                kind=str(row.get("kind", "semantic_rubric")),
+                target_text=out_txt,
+                expected=rubric,
+                context=ctx_txt,
+                threshold=threshold,
+                case_input=row.get("input"),
+            )
+            sc, conf, *_rest = await router._invoke_judge_model(
+                judge_model=target_judge, spec=spec, case_output=out_txt, run_id="calibrate"
+            )
+            pred_pass = sc >= threshold
+            # Confidence margin: use judge confidence weighted by score certainty
+            cert_conf = round(max(conf, min(1.0, 0.5 + abs(sc - threshold))), 4)
+            samples.append(
+                CalibrationSample(
+                    confidence=cert_conf,
+                    agreed=(pred_pass == gold_pass),
+                    gold_pass=gold_pass,
+                    pred_pass=pred_pass,
+                )
+            )
+        return samples
+
+    samples = asyncio.run(_score_all())
+    cert = calibrate_selective_threshold(
+        samples, alpha=alpha, delta=delta, judge_model=target_judge
+    )
+    if save:
+        cal_path = cfg.db_path.parent / "calibration.json"
+        cal_path.parent.mkdir(parents=True, exist_ok=True)
+        cal_path.write_text(cert.model_dump_json(indent=2), encoding="utf-8")
+
+    console.print(
+        Panel(
+            f"[bold green]Calibration Certificate Computed[/bold green]\n"
+            f"Judge: {cert.judge_model} | N={cert.calibration_n} | Covered={cert.covered_n} ({cert.empirical_coverage:.1%})\n"
+            f"Threshold λ*: [bold cyan]{cert.threshold_lambda:.2f}[/bold cyan] | "
+            f"Guarantee: P(agree ≥ {1.0 - cert.alpha:.0%}) ≥ {1.0 - cert.delta:.0%}\n"
+            f"Empirical Risk: {cert.empirical_risk:.3f} | Exact Binomial UCB R+: {cert.upper_risk_bound:.4f}\n"
+            f"Rogan-Gladen Sens={cert.sensitivity:.3f} · Spec={cert.specificity:.3f} · Judge SE={cert.judge_se:.4f}",
+            title="Kalpa Trust-or-Escalate Calibration",
+            border_style="cyan",
+        )
+    )
+
+
+@app.command()
+def bisect(
+    case_id: Annotated[str, typer.Argument(help="Regressed or failed case ID to pinpoint.")],
+    baseline_ref: Annotated[
+        str | None, typer.Option("--baseline", "-b", help="Baseline name or run ID.")
+    ] = None,
+    candidate_ref: Annotated[
+        str | None, typer.Option("--candidate", "-c", help="Candidate run ID (defaults to latest run).")
+    ] = None,
+    target: Annotated[
+        Path | None, typer.Option("--target", "-t", help="Optional @eval_test file override for counterfactual replay.")
+    ] = None,
+    json_out: Annotated[
+        Path | None, typer.Option("--json-out", help="Write SpanBisectResult JSON file.")
+    ] = None,
+) -> None:
+    """Counterfactually bisect baseline vs candidate trace spans to isolate causal regression step."""
+    cfg, db = _resolve_db()
+    base_key = baseline_ref or cfg.default_baseline
+    base_run = db.get_baseline_run(base_key) or db.get_run(base_key)
+    if base_run is None:
+        console.print(f"[red]Baseline '{base_key}' not found.[/red]")
+        raise typer.Exit(code=1)
+
+    cand_run = _resolve_run(db, candidate_ref)
+    result = asyncio.run(
+        bisect_runs_case(
+            baseline_run=base_run,
+            candidate_run=cand_run,
+            case_id=case_id,
+            target_path=target,
+            config=cfg,
+            db=db,
+        )
+    )
+    if json_out is not None:
+        json_out.write_text(result.model_dump_json(indent=2), encoding="utf-8")
+
+    mode = "[bold green]CAUSALLY VERIFIED[/bold green]" if result.causally_verified else "[yellow]STRUCTURAL DIFF[/yellow]"
+    console.print(
+        Panel(
+            f"Status: {mode} | Case: [cyan]{result.case_id}[/cyan] | Replay Probes: {result.replay_calls}\n"
+            f"Culprit Span: [bold red]#{result.culprit_span_index} {result.culprit_span_name}[/bold red] "
+            f"(kind={result.culprit_kind})\n"
+            f"Summary: {result.divergence_summary}\n\n"
+            f"[green]Baseline Span Output:[/green] {result.baseline_span_output}\n"
+            f"[red]Candidate Span Output:[/red] {result.candidate_span_output}",
+            title="Kalpa Counterfactual Span Bisection",
+            border_style="cyan",
+        )
+    )

@@ -112,6 +112,20 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
             )
 
         tier_attr = " ".join(tiers)
+        trail_pills = " ".join(
+            f"<span class='pill pill-esc'>TRAIL: {_esc(td.category)}</span>"
+            for td in res.trace_diagnostics[:4]
+        )
+        trail_banner = (
+            "<div class='section-label'>TRAIL Span Diagnostics</div><ul>"
+            + "".join(
+                f"<li><code>{_esc(td.category)}</code> ({_esc(td.severity)}) on <strong>{_esc(td.span_name)}</strong>: {_esc(td.detail)}</li>"
+                for td in res.trace_diagnostics
+            )
+            + "</ul>"
+            if res.trace_diagnostics
+            else ""
+        )
         case_cards_html.append(
             f"""
             <article class="case-card {status_cls}"
@@ -127,15 +141,18 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
                   <span class="muted">{_esc(res.test_name)}</span>
                   {"<span class='pill pill-esc'>ESCALATED</span>" if has_escalation else ""}
                   {f"<span class='pill pill-cache'>{res.cache_hits} CACHE</span>" if res.cache_hits else ""}
+                  {trail_pills}
                 </div>
                 <div class="case-metrics">
                   <span>Score: <strong>{res.score:.3f}</strong></span>
+                  {f"<span>pass^{res.trials_total}: <strong>{res.pass_hat_k:.0%}</strong></span>" if res.trials_total > 1 and res.pass_hat_k is not None else ""}
                   <span>Spans: <strong>{len(res.spans)}</strong></span>
                   <span>Credits: <strong>{res.actual_credits:.4f}</strong></span>
                   <span>{res.duration_ms:.1f} ms</span>
                 </div>
               </div>
               <div class="case-body">
+                {trail_banner}
                 <div class="section-label">Agent Output</div>
                 <pre class="output-box">{_esc(res.output or (res.error or ""))}</pre>
 
@@ -177,11 +194,22 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
                 </tr>
                 """
             )
+        paired_html = ""
+        if diff.paired_stats is not None and diff.paired_stats.n_paired > 0:
+            ps = diff.paired_stats
+            paired_html = (
+                f"<p class='muted'>Paired Δ: <strong>{ps.mean_diff:+.3f}</strong> · "
+                f"95% CI [{ps.ci95_low:+.3f}, {ps.ci95_high:+.3f}] · "
+                f"p={ps.p_value_two_sided:.4f} · McNemar p={ps.mcnemar_p_value:.4f}"
+                + (f" · ⚠️ {_esc(ps.power_warning)}" if ps.power_warning else "")
+                + "</p>"
+            )
         diff_section_html = f"""
         <section class="panel">
           <h2>Baseline vs Candidate Regression Diff ({_esc(diff.baseline_run_id)} -> {_esc(diff.candidate_run_id)})</h2>
           <p>Gate Verdict: <strong class="{"ok-text" if diff.gate_passed else "bad-text"}">{"PASSED" if diff.gate_passed else "FAILED"}</strong> ·
           Regressions: <strong>{diff.regressions_count}</strong> · Improvements: <strong>{diff.improvements_count}</strong></p>
+          {paired_html}
           <table class="mini-table">
             <thead>
               <tr><th>Case ID</th><th>Status</th><th>Base Score</th><th>Cand Score</th><th>Delta</th><th>Spans</th><th>Credits Delta</th></tr>
@@ -392,12 +420,12 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
       <div class="kpi">
         <div class="kpi-label">Pass Rate</div>
         <div class="kpi-val {"ok-text" if run.pass_rate >= 0.8 else "bad-text"}">{run.pass_rate:.1%}</div>
-        <div class="kpi-sub">{econ.passed_cases} passed / {econ.failed_cases} failed / {econ.error_cases} errors</div>
+        <div class="kpi-sub">{econ.passed_cases} passed / {econ.failed_cases} failed / {econ.error_cases} errors{f" · Adj {run.stats.adjusted_pass_rate:.1%} [{run.stats.adjusted_ci95_low:.0%}-{run.stats.adjusted_ci95_high:.0%}]" if (run.stats and run.stats.adjusted_pass_rate is not None) else ""}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Average Score</div>
         <div class="kpi-val">{run.avg_score:.3f}</div>
-        <div class="kpi-sub">{econ.total_cases} total cases (zero truncation)</div>
+        <div class="kpi-sub">{f"95% CI [{run.stats.ci95_low:.3f}, {run.stats.ci95_high:.3f}]" if run.stats else f"{econ.total_cases} total cases (zero truncation)"}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Cost Savings</div>
@@ -412,7 +440,7 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
       <div class="kpi">
         <div class="kpi-label">Tier Escalations</div>
         <div class="kpi-val">{econ.escalations_count}</div>
-        <div class="kpi-sub">T1: {econ.tier1_count} · T2: {econ.tier2_count} · T3: {econ.tier3_count}</div>
+        <div class="kpi-sub">T1: {econ.tier1_count} · T2: {econ.tier2_count} · T3: {econ.tier3_count}{f" · {econ.adaptive_trials_saved} SPRT saved" if econ.adaptive_trials_saved else ""}</div>
       </div>
     </section>
 

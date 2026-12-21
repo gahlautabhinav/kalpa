@@ -42,6 +42,7 @@ class ModelResponse(BaseModel):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     latency_ms: float = 0.0
     cache_hit: bool = False
+    logprobs: list[dict[str, float]] = Field(default_factory=list)
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -108,6 +109,111 @@ class AssertionOutcome(BaseModel):
     credits_used: float = 0.0
     naive_credits: float = 0.0
     latency_ms: float = 0.0
+    logprob_score: float | None = None
+    panel_votes: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TraceDiagnostic(BaseModel):
+    """Structured TRAIL-taxonomy trace diagnostic emitted over OpenTelemetry-like spans."""
+
+    span_id: str
+    span_name: str
+    branch: Literal["reasoning", "execution", "planning"]
+    category: str
+    severity: Literal["high", "medium", "low"] = "medium"
+    detail: str
+
+
+class RunStats(BaseModel):
+    """Miller (arXiv:2411.00640), Tau-bench (arXiv:2406.12045) & Doubly-Calibrated run stats."""
+
+    n_cases: int = 0
+    n_clusters: int | None = None
+    mean_score: float = 0.0
+    se_clt: float = 0.0
+    se_clustered: float | None = None
+    ci95_low: float = 0.0
+    ci95_high: float = 0.0
+    pass_rate: float = 0.0
+    pass_rate_se: float = 0.0
+    trials_per_case: int = 1
+    pass_hat_k: float | None = None
+    pass_at_k: float | None = None
+    adjusted_pass_rate: float | None = None
+    total_pass_rate_se: float | None = None
+    adjusted_ci95_low: float | None = None
+    adjusted_ci95_high: float | None = None
+    judge_variance_share_pct: float | None = None
+
+
+class PairedStats(BaseModel):
+    """Question-level paired statistical inference between baseline and candidate runs."""
+
+    n_paired: int = 0
+    n_clusters: int | None = None
+    mean_diff: float = 0.0
+    se_paired: float = 0.0
+    se_paired_clustered: float | None = None
+    ci95_low: float = 0.0
+    ci95_high: float = 0.0
+    z_score: float = 0.0
+    p_value_two_sided: float = 1.0
+    score_correlation: float | None = None
+    mcnemar_b_01: int = 0
+    mcnemar_c_10: int = 0
+    mcnemar_p_value: float = 1.0
+    min_detectable_effect_80: float | None = None
+    statistically_significant: bool = False
+    power_warning: str | None = None
+
+
+class CalibrationCertificate(BaseModel):
+    """Trust-or-Escalate (arXiv:2407.18370) selective calibration + Rogan-Gladen confusion metrics."""
+
+    method: str = "fixed_sequence_binomial_ucb"
+    alpha: float = 0.15
+    delta: float = 0.05
+    threshold_lambda: float = 0.75
+    calibration_n: int = 0
+    covered_n: int = 0
+    empirical_coverage: float = 0.0
+    empirical_risk: float = 0.0
+    upper_risk_bound: float = 1.0
+    sensitivity: float = 1.0
+    specificity: float = 1.0
+    calibration_pos_n: int = 0
+    calibration_neg_n: int = 0
+    judge_se: float = 0.0
+    judge_model: str = ""
+    calibrated_at: str = Field(default_factory=utc_now_iso)
+
+
+class BisectStep(BaseModel):
+    """Single counterfactual binary-search step splicing first k baseline span outputs."""
+
+    spliced_prefix: int
+    passed: bool
+    score: float
+    target_span_name: str = ""
+
+
+class SpanBisectResult(BaseModel):
+    """Causal span-level regression localization result (Counterfactual Span Bisection)."""
+
+    case_id: str
+    baseline_run_id: str
+    candidate_run_id: str
+    total_baseline_spans: int
+    total_candidate_spans: int
+    replay_calls: int = 0
+    causally_verified: bool = False
+    culprit_span_index: int | None = None
+    culprit_span_name: str | None = None
+    culprit_kind: str | None = None
+    baseline_span_output: Any = None
+    candidate_span_output: Any = None
+    divergence_summary: str = ""
+    steps: list[BisectStep] = Field(default_factory=list)
 
 
 class EvalCase(BaseModel):
@@ -146,6 +252,15 @@ class CaseResult(BaseModel):
     naive_credits: float = 0.0
     tags: list[str] = Field(default_factory=list)
     error: str | None = None
+    cluster_id: str | None = None
+    trials_total: int = 1
+    trials_passed: int = 0
+    pass_hat_k: float | None = None
+    pass_at_k: float | None = None
+    trial_scores: list[float] = Field(default_factory=list)
+    early_stopped: bool = False
+    stopping_reason: str | None = None
+    trace_diagnostics: list[TraceDiagnostic] = Field(default_factory=list)
 
 
 class EconomySummary(BaseModel):
@@ -168,6 +283,7 @@ class EconomySummary(BaseModel):
     naive_credits: float = 0.0
     saved_credits: float = 0.0
     savings_pct: float = 0.0
+    adaptive_trials_saved: int = 0
 
 
 class EvalRun(BaseModel):
@@ -186,6 +302,8 @@ class EvalRun(BaseModel):
     is_offpeak: bool = False
     results: list[CaseResult] = Field(default_factory=list)
     economy: EconomySummary = Field(default_factory=EconomySummary)
+    stats: RunStats | None = None
+    calibration: CalibrationCertificate | None = None
     merkle_root: str = ""
 
     @property
@@ -262,6 +380,7 @@ class RunDiff(BaseModel):
     avg_score_candidate: float = 0.0
     regressions_count: int = 0
     improvements_count: int = 0
+    paired_stats: PairedStats | None = None
     gate_passed: bool = True
     gate_failures: list[str] = Field(default_factory=list)
 
@@ -289,6 +408,8 @@ class RunAttestation(BaseModel):
     pass_rate: float
     avg_score: float
     economy: EconomySummary
+    stats: RunStats | None = None
+    calibration: CalibrationCertificate | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     manifest_sha256: str = ""
 

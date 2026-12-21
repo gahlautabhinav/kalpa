@@ -152,7 +152,7 @@ class Expectation:
 
     def to_be_valid_json(
         self,
-        required_keys: list[str] | None = None,
+        required_keys: list[str] | dict[str, Any] | None = None,
         *,
         name: str | None = None,
     ) -> Expectation:
@@ -161,7 +161,43 @@ class Expectation:
                 name=name or "valid_json",
                 kind="json_schema",
                 target_text=self._target_text,
-                expected=required_keys or [],
+                expected=required_keys if required_keys is not None else [],
+                case_input=self._case_input,
+            )
+        )
+
+    def to_match_state(
+        self,
+        expected_state: dict[str, Any],
+        *,
+        exact: bool = False,
+        name: str | None = None,
+    ) -> Expectation:
+        """Assert final agent/database state equivalence (Tau-bench DB state check)."""
+        return self._enqueue(
+            AssertionSpec(
+                name=name or "state_match",
+                kind="state_match",
+                expected={"state": expected_state, "exact": exact},
+                case_input=self._case_input,
+                actual_state=getattr(self._target, "state", None)
+                if not isinstance(self._target, dict)
+                else self._target,
+            )
+        )
+
+    def to_have_no_trace_errors(
+        self,
+        *,
+        allowed_tools: list[str] | None = None,
+        name: str | None = None,
+    ) -> Expectation:
+        """Assert zero TRAIL taxonomy failures (API errors, loops, imagined tools, bad args)."""
+        return self._enqueue(
+            AssertionSpec(
+                name=name or "trace_clean",
+                kind="trace_clean",
+                expected={"allowed_tools": allowed_tools},
                 case_input=self._case_input,
             )
         )
@@ -225,6 +261,10 @@ class Expectation:
         *,
         threshold: float = 0.70,
         force_tier: AssertionTier | None = None,
+        objective: bool = False,
+        use_poll: bool | None = None,
+        symmetric_pairwise: bool | None = None,
+        baseline_text: str | None = None,
         name: str | None = None,
     ) -> Expectation:
         return self._enqueue(
@@ -236,6 +276,10 @@ class Expectation:
                 threshold=threshold,
                 case_input=self._case_input,
                 force_tier=force_tier,
+                objective=objective,
+                use_poll=use_poll,
+                symmetric_pairwise=symmetric_pairwise,
+                baseline_text=baseline_text,
             )
         )
 
@@ -245,12 +289,13 @@ class Expectation:
         *,
         threshold: float = 0.70,
         force_tier: AssertionTier | None = None,
+        atomic: bool = False,
         name: str | None = None,
     ) -> Expectation:
         return self._enqueue(
             AssertionSpec(
-                name=name or "groundedness",
-                kind="groundedness",
+                name=name or ("groundedness_atomic" if atomic else "groundedness"),
+                kind="groundedness_atomic" if atomic else "groundedness",
                 target_text=self._target_text,
                 expected="Response must be factually grounded in the provided context.",
                 context=context,

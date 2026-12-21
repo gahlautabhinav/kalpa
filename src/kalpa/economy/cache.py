@@ -39,19 +39,21 @@ class ContentAddressableCache:
         temperature: float,
         tools: list[dict[str, Any]] | None = None,
         response_format: dict[str, Any] | None = None,
+        trial_index: int = 0,
     ) -> str:
         """Build canonical SHA-256 key for an LLM completion request."""
-        return canonical_sha256(
-            {
-                "v": 1,
-                "kind": "model",
-                "model": model,
-                "messages": messages,
-                "temperature": round(temperature, 6),
-                "tools": tools or [],
-                "response_format": response_format or {},
-            }
-        )
+        payload: dict[str, Any] = {
+            "v": 1,
+            "kind": "model",
+            "model": model,
+            "messages": messages,
+            "temperature": round(temperature, 6),
+            "tools": tools or [],
+            "response_format": response_format or {},
+        }
+        if trial_index > 0:
+            payload["trial_index"] = trial_index
+        return canonical_sha256(payload)
 
     @staticmethod
     def make_judge_key(

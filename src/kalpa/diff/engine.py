@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from kalpa.config import GateConfig
+from kalpa.diff.statistics import compute_paired_stats
 from kalpa.models import (
     AssertionDiff,
     CaseDiff,
@@ -139,6 +140,7 @@ def diff_runs(
     pass_rate_cand = round(candidate.pass_rate, 4)
     avg_base = round(baseline.avg_score, 4)
     avg_cand = round(candidate.avg_score, 4)
+    paired_stats = compute_paired_stats(baseline.results, candidate.results)
 
     gate_failures: list[str] = []
     if regressions_count > gate.max_regressions:
@@ -151,9 +153,23 @@ def diff_runs(
         )
     score_drop = round(avg_base - avg_cand, 4)
     if score_drop > gate.max_score_drop:
-        gate_failures.append(
-            f"Average score dropped by {score_drop:.3f}, exceeding max_score_drop={gate.max_score_drop:.3f}."
-        )
+        if gate.require_statistical_significance and paired_stats.n_paired >= 2:
+            if paired_stats.statistically_significant:
+                gate_failures.append(
+                    f"Statistically significant score drop {score_drop:.3f} (p={paired_stats.p_value_two_sided:.4f}) "
+                    f"exceeded max_score_drop={gate.max_score_drop:.3f}."
+                )
+        else:
+            gate_failures.append(
+                f"Average score dropped by {score_drop:.3f}, exceeding max_score_drop={gate.max_score_drop:.3f}."
+            )
+
+    if gate.min_pass_hat_k is not None and candidate.stats and candidate.stats.pass_hat_k is not None:
+        if candidate.stats.pass_hat_k < gate.min_pass_hat_k:
+            gate_failures.append(
+                f"Candidate pass^{candidate.stats.trials_per_case} ({candidate.stats.pass_hat_k:.1%}) "
+                f"is below min_pass_hat_k={gate.min_pass_hat_k:.1%}."
+            )
 
     return RunDiff(
         baseline_run_id=baseline.run_id,
@@ -167,6 +183,7 @@ def diff_runs(
         avg_score_candidate=avg_cand,
         regressions_count=regressions_count,
         improvements_count=improvements_count,
+        paired_stats=paired_stats,
         gate_passed=len(gate_failures) == 0,
         gate_failures=gate_failures,
     )

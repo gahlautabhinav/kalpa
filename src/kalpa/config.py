@@ -14,6 +14,8 @@ class GateConfig(BaseModel):
     max_regressions: int = 0
     min_pass_rate: float = 0.80
     max_score_drop: float = 0.05
+    require_statistical_significance: bool = False
+    min_pass_hat_k: float | None = None
 
 
 class EconomyConfig(BaseModel):
@@ -23,6 +25,13 @@ class EconomyConfig(BaseModel):
     borderline_low: float = 0.45
     borderline_high: float = 0.75
     confidence_threshold: float = 0.75
+    use_logprobs: bool = True
+    evidence_first: bool = True
+    simulated_annotators_n: int = 0
+    enable_poll_jury: bool = False
+    symmetric_pairwise: bool = False
+    adaptive_trials: bool = False
+    target_reliability: float = 0.999
     offpeak_rate_multiplier: float = 0.5
     offpeak_start_utc: str = "16:30"
     offpeak_end_utc: str = "00:30"
@@ -35,6 +44,8 @@ class ProviderConfig(BaseModel):
     default_model: str = "mock://support-agent-v1"
     judge_fast_model: str = "mock://judge-fast"
     judge_heavy_model: str = "mock://judge-heavy"
+    judge_reasoning_model: str | None = None
+    judge_poll_models: list[str] = Field(default_factory=list)
     timeout_seconds: float = 60.0
     max_retries: int = 3
     openai_base_url: str = "https://api.openai.com/v1"
@@ -65,6 +76,8 @@ default_baseline = "main"
 default_model = "mock://support-agent-v1"
 judge_fast_model = "mock://judge-fast"
 judge_heavy_model = "mock://judge-heavy"
+# judge_reasoning_model = "deepseek/deepseek-reasoner"
+# judge_poll_models = ["mock://judge-fast", "mock://judge-alt", "mock://judge-heavy"]
 timeout_seconds = 60.0
 max_retries = 3
 
@@ -73,6 +86,13 @@ cache_enabled = true
 borderline_low = 0.45
 borderline_high = 0.75
 confidence_threshold = 0.75
+use_logprobs = true
+evidence_first = true
+simulated_annotators_n = 0
+enable_poll_jury = false
+symmetric_pairwise = false
+adaptive_trials = false
+target_reliability = 0.999
 offpeak_rate_multiplier = 0.5
 offpeak_start_utc = "16:30"
 offpeak_end_utc = "00:30"
@@ -81,6 +101,7 @@ offpeak_end_utc = "00:30"
 max_regressions = 0
 min_pass_rate = 0.80
 max_score_drop = 0.05
+require_statistical_significance = false
 """
 
 
