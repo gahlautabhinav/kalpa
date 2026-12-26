@@ -11,5 +11,7 @@
     "gate_status": "STOP_BELOW_CHANCE",
     "stop_reason": "No Verdict (Dev Baseline Below 55% Balanced Accuracy Competence)",
     "variants": {}
-  }
+  },
+  "status": "SUPERSEDED",
+  "superseded_by": "Amendment 1 (2026-12-27)"
 }

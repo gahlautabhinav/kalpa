@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -10,10 +11,13 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.public_benchmark import (  # noqa: E402
     JudgeBenchItem,
     RAGTruthItem,
+    UniformQwenJudge,
     balanced_accuracy,
     chunk_tokens_with_tokenizer,
     cluster_bootstrap_metric,
     dual_rate_random_ragtruth_control,
+    first_differing_token_ids,
+    parse_pairwise_verdict,
     partition_judgebench_items,
     partition_ragtruth_items,
     question_cluster_id,
@@ -183,3 +187,72 @@ def test_deberta_sentence_chunking_on_few_dev_rows() -> None:
     # Cluster bootstrap sanity
     lo_pt = cluster_bootstrap_metric({"s1": [1.0, 1.0], "s2": [0.0, 0.0]}, lambda rs: sum(rs) / len(rs), n_boot=200)
     assert 0.0 <= lo_pt[1] <= lo_pt[0] <= lo_pt[2] <= 1.0
+
+
+def test_qwen25_real_tokenizer_first_differing_verdict_tokens() -> None:
+    import importlib.util
+
+    import pytest
+
+    if importlib.util.find_spec("transformers") is None:
+        pytest.skip("transformers extra not installed")
+
+    from transformers import AutoTokenizer
+
+    try:
+        tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B-Instruct", local_files_only=True)
+    except OSError:
+        pytest.skip("Qwen/Qwen2.5-3B-Instruct tokenizer not cached locally")
+
+    # Non-clashing FIRST/SECOND labels must resolve to distinct compared token IDs
+    first_id, second_id = first_differing_token_ids(tok, "FIRST", "SECOND")
+    assert first_id != second_id
+    assert tok.encode("FIRST", add_special_tokens=False) == [first_id]
+    assert tok.encode("SECOND", add_special_tokens=False) == [second_id]
+
+    # SUPPORTED/UNSUPPORTED share suffix token 'UPPORTED'; first_differing_token_ids must pick distinct prefix tokens
+    sup_ids = tok.encode("SUPPORTED", add_special_tokens=False)
+    unsup_ids = tok.encode("UNSUPPORTED", add_special_tokens=False)
+    assert sup_ids[-1] == unsup_ids[-1]
+    sup_id, unsup_id = first_differing_token_ids(tok, "SUPPORTED", "UNSUPPORTED")
+    assert sup_id != unsup_id
+    assert sup_id == sup_ids[0] and unsup_id == unsup_ids[0]
+
+    # Identical or prefix-overlapping pairs sharing the compared token MUST fail cleanly
+    with pytest.raises(ValueError, match="share every prefix token"):
+        first_differing_token_ids(tok, "WIN", "WIN")
+    with pytest.raises(ValueError, match="share every prefix token"):
+        first_differing_token_ids(tok, "UPPORTED", "UPPORTED")
+
+
+def test_pairwise_verdict_only_parser_ignores_option_letters() -> None:
+    assert parse_pairwise_verdict('{"verdict": "FIRST"}') == ("FIRST", 0.50)
+    assert parse_pairwise_verdict('{"verdict": "SECOND"}') == ("SECOND", 0.50)
+    assert parse_pairwise_verdict('{"verdict": "E"}') == (None, 0.50)
+    assert parse_pairwise_verdict('{"winner": "A"}') == (None, 0.50)
+    assert parse_pairwise_verdict('The correct option is B.') == (None, 0.50)
+
+
+def test_run_chat_refuses_silent_prompt_truncation() -> None:
+    import types
+
+    import pytest
+
+    class _FakeTok:
+        def apply_chat_template(self, msgs: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = True) -> str:
+            return " ".join(m["content"] for m in msgs)
+
+        def __call__(self, prompt: str, return_tensors: str = "pt", truncation: bool = False) -> dict[str, Any]:
+            assert truncation is False
+            import torch
+
+            return {"input_ids": torch.zeros((1, 20000), dtype=torch.long)}
+
+    fake_judge: Any = UniformQwenJudge.__new__(UniformQwenJudge)
+    fake_judge.model_id = "Qwen/Qwen2.5-3B-Instruct"
+    fake_judge.tok = _FakeTok()
+    fake_judge.mod = types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=32768))
+    fake_judge.input_device = "cpu"
+
+    with pytest.raises(RuntimeError, match="refusing silent truncation"):
+        UniformQwenJudge._run_chat(fake_judge, "sys", "very long user prompt", ("FIRST", "SECOND"), max_new_tokens=16)

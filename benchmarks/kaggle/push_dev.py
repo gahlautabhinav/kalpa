@@ -41,12 +41,14 @@ def _username() -> str:
     return m.group(1)
 
 
-def _build_kaggle_runner_script(src_code: str) -> str:
+def _build_kaggle_runner_script(src_code: str, track: str = "both") -> str:
     body = src_code.replace("from __future__ import annotations\n", "")
     bootstrap = (
         '"""Kaggle GPU T4 x2 Dev runner (generated from benchmarks/public_benchmark.py)."""\n'
         "from __future__ import annotations\n\n"
         "import importlib.util, subprocess, sys\n"
+        f"if '--track' not in sys.argv and {track!r} != 'both':\n"
+        f"    sys.argv.extend(['--track', {track!r}])\n"
         "for pkg, pip_name in (('datasets', 'datasets'), ('bitsandbytes', 'bitsandbytes'), ('accelerate', 'accelerate'), ('openai', 'openai')):\n"
         "    if importlib.util.find_spec(pkg) is None:\n"
         "        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', pip_name])\n"
@@ -64,7 +66,8 @@ def _build_kaggle_runner_script(src_code: str) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Dev-only JudgeBench + RAGTruth on Kaggle T4 x2.")
+    parser = argparse.ArgumentParser(description="Run Dev-only JudgeBench/RAGTruth on Kaggle T4 x2.")
+    parser.add_argument("--track", choices=["both", "judgebench", "ragtruth"], default="both")
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "benchmarks" / "results" / "public_dev")
     parser.add_argument("--fetch", action="store_true")
     args = parser.parse_args()
@@ -75,7 +78,9 @@ def main() -> None:
         with tempfile.TemporaryDirectory() as tmp:
             kdir = Path(tmp)
             raw_src = (REPO_ROOT / "benchmarks" / "public_benchmark.py").read_text(encoding="utf-8")
-            (kdir / "run_dev_bench.py").write_text(_build_kaggle_runner_script(raw_src), encoding="utf-8")
+            (kdir / "run_dev_bench.py").write_text(
+                _build_kaggle_runner_script(raw_src, track=args.track), encoding="utf-8"
+            )
             meta = {
                 "id": kernel_id,
                 "title": KERNEL_SLUG,

@@ -142,23 +142,38 @@ def _extract_json_dict(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def first_differing_token_ids(tokenizer: Any, label_1: str, label_2: str) -> tuple[int, int]:
+    """Return the first differing token IDs between two verdict labels (fail if shared/prefix)."""
+    ids_1: list[int] = list(tokenizer.encode(label_1, add_special_tokens=False))
+    ids_2: list[int] = list(tokenizer.encode(label_2, add_special_tokens=False))
+    if not ids_1 or not ids_2:
+        raise ValueError(f"Empty tokenization for verdict labels {label_1!r} / {label_2!r}.")
+    for a, b in zip(ids_1, ids_2, strict=False):
+        if a != b:
+            return int(a), int(b)
+    raise ValueError(
+        f"Labels {label_1!r} ({ids_1}) and {label_2!r} ({ids_2}) share every prefix token; "
+        "cannot extract a distinct logit comparison token."
+    )
+
+
 def parse_pairwise_verdict(raw: str) -> tuple[str | None, float]:
-    """Parse winner ('A'|'B'|None) and confidence from pairwise judge output."""
+    """Parse verdict ('FIRST'|'SECOND'|None) and confidence from pairwise judge output."""
     obj = _extract_json_dict(raw)
     winner: str | None = None
     conf = 0.50
     if obj is not None:
-        w_raw = str(obj.get("winner") or obj.get("verdict") or "").strip().upper()
-        if w_raw in {"A", "RESPONSE_A", "RESPONSE A"}:
-            winner = "A"
-        elif w_raw in {"B", "RESPONSE_B", "RESPONSE B"}:
-            winner = "B"
+        w_raw = str(obj.get("verdict") or obj.get("winner") or "").strip().upper()
+        if w_raw in {"FIRST", "FIRST_RESPONSE", "FIRST RESPONSE"}:
+            winner = "FIRST"
+        elif w_raw in {"SECOND", "SECOND_RESPONSE", "SECOND RESPONSE"}:
+            winner = "SECOND"
         try:
             conf = max(0.50, min(1.0, float(obj.get("confidence", 0.50))))
         except (TypeError, ValueError):
             conf = 0.50
     if winner is None:
-        m = re.search(r'"winner"\s*:\s*"([AB])"', raw, re.IGNORECASE)
+        m = re.search(r'"(?:verdict|winner)"\s*:\s*"(FIRST|SECOND)"', raw, re.IGNORECASE)
         if m:
             winner = m.group(1).upper()
     return winner, conf
@@ -446,23 +461,54 @@ def _judge_precision_setup() -> tuple[str, bool]:
     return "4bit_nf4_uniform", True
 
 
+def _estimate_fp16_gb(config: Any) -> float:
+    """Estimate FP16 weight footprint in GiB from HF AutoConfig."""
+    vocab = int(getattr(config, "vocab_size", 152000))
+    hidden = int(getattr(config, "hidden_size", 2048))
+    layers = int(getattr(config, "num_hidden_layers", 24))
+    inter = int(getattr(config, "intermediate_size", hidden * 4))
+    n_heads = int(getattr(config, "num_attention_heads", 16))
+    n_kv = int(getattr(config, "num_key_value_heads", n_heads))
+    head_dim = int(getattr(config, "head_dim", hidden // max(1, n_heads)))
+    tied = bool(getattr(config, "tie_word_embeddings", False))
+    emb_params = vocab * hidden * (1 if tied else 2)
+    attn_params = layers * (2 * hidden * hidden + 2 * hidden * n_kv * head_dim)
+    mlp_params = layers * (3 * hidden * inter)
+    total_params = emb_params + attn_params + mlp_params
+    return round((total_params * 2) / (1024**3), 3)
+
+
+def cuda_peak_per_gpu() -> list[float]:
+    """Return per-GPU peak allocated memory in GiB across all visible CUDA devices."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return []
+    return [round(torch.cuda.max_memory_allocated(i) / (1024**3), 3) for i in range(torch.cuda.device_count())]
+
+
 class UniformQwenJudge:
-    """Loaded Qwen2.5 judge extracting both JSON verdict/confidence and A/B or SUPPORTED/UNSUPPORTED logit margin."""
+    """Loaded Qwen2.5 judge extracting verdict and first-differing-token logit margin."""
 
     def __init__(self, model_id: str, precision_mode: str, use_4bit: bool) -> None:
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
         self.model_id = model_id
         self.precision_mode = precision_mode
+        self.placement_mode = "cpu"
         self.tok: Any = AutoTokenizer.from_pretrained(model_id)
+        cfg: Any = AutoConfig.from_pretrained(model_id)
+        self.est_fp16_gb = _estimate_fp16_gb(cfg)
         kwargs: dict[str, Any] = {}
         if torch.cuda.is_available():
-            kwargs["device_map"] = "auto"
+            gpu0_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             if use_4bit:
                 from transformers import BitsAndBytesConfig
 
                 bnb_cls: Any = BitsAndBytesConfig
+                kwargs["device_map"] = "auto"
+                self.placement_mode = "4bit_auto"
                 kwargs["quantization_config"] = bnb_cls(
                     load_in_4bit=True,
                     bnb_4bit_compute_dtype=torch.float16,
@@ -470,17 +516,52 @@ class UniformQwenJudge:
                 )
             else:
                 kwargs["torch_dtype"] = torch.float16
+                if self.est_fp16_gb + 3.0 <= gpu0_gb:
+                    kwargs["device_map"] = {"": 0}
+                    self.placement_mode = "single_gpu_0"
+                else:
+                    kwargs["device_map"] = "auto"
+                    self.placement_mode = "multi_gpu_auto"
         self.mod: Any = AutoModelForCausalLM.from_pretrained(model_id, **kwargs)
         eval_fn: Any = self.mod.eval
         eval_fn()
+        raw_dmap = getattr(self.mod, "hf_device_map", None)
+        self.device_map_info: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_dmap.items()}
+            if isinstance(raw_dmap, dict)
+            else {"": str(self.mod.device)}
+        )
+        self.input_device = next(self.mod.parameters()).device
 
-    def _run_chat(self, system: str, user: str, choice_tokens: tuple[str, str], max_new_tokens: int = 96) -> dict[str, Any]:
+    def warmup(self, n: int = 2) -> None:
+        """Run untimed warmup passes to initialize CUDA kernels/caches cleanly."""
+        import torch
+
+        for _ in range(n):
+            self.judge_pair(
+                "Warmup check: Which answer correctly states 2 + 2 = 4?",
+                "The sum of 2 + 2 is 4.",
+                "The sum of 2 + 2 is 5.",
+            )
+        if torch.cuda.is_available():
+            for i in range(torch.cuda.device_count()):
+                torch.cuda.reset_peak_memory_stats(i)
+
+    def _run_chat(self, system: str, user: str, choice_tokens: tuple[str, str], max_new_tokens: int = 16) -> dict[str, Any]:
         import torch
 
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         prompt = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        inputs = self.tok(prompt, return_tensors="pt", truncation=True, max_length=3584).to(self.mod.device)
-        in_tok = int(inputs["input_ids"].shape[-1])
+        tok_inputs = self.tok(prompt, return_tensors="pt", truncation=False)
+        in_tok = int(tok_inputs["input_ids"].shape[-1])
+        model_ctx = int(getattr(self.mod.config, "max_position_embeddings", 32768))
+        max_prompt_tokens = min(max(1024, model_ctx - max_new_tokens), 16384)
+        if in_tok > max_prompt_tokens:
+            raise RuntimeError(
+                f"Prompt length {in_tok} tokens exceeds max_prompt_tokens={max_prompt_tokens} "
+                f"for {self.model_id}; refusing silent truncation."
+            )
+        inputs = tok_inputs.to(self.input_device)
 
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -497,10 +578,10 @@ class UniformQwenJudge:
         out_tok = int(gen_ids.shape[-1])
         text = self.tok.decode(gen_ids, skip_special_tokens=True).strip()
 
-        # Token-level logit probability between binary choice alternatives at decision step
-        tok_a_id = self.tok.encode(choice_tokens[0], add_special_tokens=False)[-1]
-        tok_b_id = self.tok.encode(choice_tokens[1], add_special_tokens=False)[-1]
+        # Token-level logit probability at the first differing token of the binary verdict labels
+        tok_a_id, tok_b_id = first_differing_token_ids(self.tok, choice_tokens[0], choice_tokens[1])
         logit_conf = 0.50
+        verdict_token_found = False
         for step_idx, gid in enumerate(gen_ids.tolist()):
             if gid in {tok_a_id, tok_b_id} and step_idx < len(out.scores):
                 step_logits = out.scores[step_idx][0]
@@ -509,6 +590,7 @@ class UniformQwenJudge:
                 m = max(la, lb)
                 pa = math.exp(la - m) / (math.exp(la - m) + math.exp(lb - m))
                 logit_conf = max(pa, 1.0 - pa)
+                verdict_token_found = True
                 break
 
         return {
@@ -517,25 +599,28 @@ class UniformQwenJudge:
             "completion_tokens": out_tok,
             "gpu_seconds": gpu_s,
             "logit_conf": round(logit_conf, 4),
+            "compared_token_ids": [tok_a_id, tok_b_id],
+            "verdict_token_found": verdict_token_found,
         }
 
     def judge_pair(self, question: str, resp_1: str, resp_2: str) -> dict[str, Any]:
         sys_msg = (
-            'Compare Response A and Response B strictly for correctness. '
-            'Reply ONLY with JSON starting with {"winner": "A" or "B", "confidence": <0.50-1.00>, "reason": "<brief>"}.'
+            "You are an impartial evaluator comparing two candidate responses (FIRST and SECOND) strictly for correctness against the question. "
+            "Do NOT solve or answer the question yourself; only judge which candidate response is more correct. "
+            'Output ONLY valid JSON: {"verdict": "FIRST"} or {"verdict": "SECOND"} with no explanation.'
         )
-        usr_msg = f"QUESTION:\n{question}\n\nRESPONSE A:\n{resp_1}\n\nRESPONSE B:\n{resp_2}"
-        res = self._run_chat(sys_msg, usr_msg, ("A", "B"))
+        usr_msg = f"QUESTION:\n{question}\n\nFIRST RESPONSE:\n{resp_1}\n\nSECOND RESPONSE:\n{resp_2}"
+        res = self._run_chat(sys_msg, usr_msg, ("FIRST", "SECOND"), max_new_tokens=16)
         winner, json_conf = parse_pairwise_verdict(res["raw"])
         return {**res, "winner": winner, "json_conf": json_conf}
 
     def judge_ragtruth(self, context: str, prompt: str, response: str) -> dict[str, Any]:
         sys_msg = (
             "Decide whether EVERY claim in RESPONSE is directly supported by SOURCE CONTEXT without fabrication or unsupported extrapolation. "
-            'Reply ONLY with JSON starting with {"verdict": "SUPPORTED" or "UNSUPPORTED", "confidence": <0.50-1.00>, "reason": "<brief>"}.'
+            'Output ONLY valid JSON: {"verdict": "SUPPORTED"} or {"verdict": "UNSUPPORTED"} with no explanation.'
         )
         usr_msg = f"SOURCE CONTEXT:\n{context}\n\nTASK PROMPT:\n{prompt}\n\nRESPONSE:\n{response}"
-        res = self._run_chat(sys_msg, usr_msg, ("SUPPORTED", "UNSUPPORTED"))
+        res = self._run_chat(sys_msg, usr_msg, ("SUPPORTED", "UNSUPPORTED"), max_new_tokens=16)
         supported, json_conf = parse_grounding_verdict(res["raw"])
         return {**res, "supported": supported, "json_conf": json_conf}
 
@@ -645,8 +730,10 @@ def unload_cuda() -> float:
 
     peak_gb = 0.0
     if torch.cuda.is_available():
-        peak_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 3)
-        torch.cuda.reset_peak_memory_stats()
+        n_dev = torch.cuda.device_count()
+        peak_gb = round(sum(torch.cuda.max_memory_allocated(i) for i in range(n_dev)) / (1024**3), 3)
+        for i in range(n_dev):
+            torch.cuda.reset_peak_memory_stats(i)
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -683,18 +770,26 @@ def _evaluate_judgebench_dev(
 ) -> dict[str, Any]:
     results_by_model: dict[str, dict[str, dict[str, Any]]] = {}
     peak_vram: dict[str, float] = {}
+    peak_vram_per_gpu: dict[str, list[float]] = {}
+    device_maps: dict[str, dict[str, str]] = {}
+    placement_modes: dict[str, str] = {}
 
     for label, model_id in (("small", SMALL_JUDGE_ID), ("large", LARGE_JUDGE_ID)):
-        ckpt = CheckpointStore(out_dir / f"ckpt_jb_dev_{label}.jsonl")
+        ckpt = CheckpointStore(out_dir / f"ckpt_jb_dev_v2_{label}.jsonl")
         done = ckpt.load()
         pending = [it for it in dev_items if it.pair_id not in done]
         if pending:
             judge = UniformQwenJudge(model_id, precision_mode, use_4bit)
+            device_maps[model_id] = judge.device_map_info
+            placement_modes[model_id] = judge.placement_mode
+            judge.warmup(2)
             for it in pending:
                 ab = judge.judge_pair(it.question, it.response_a, it.response_b)
                 ba = judge.judge_pair(it.question, it.response_b, it.response_a)
-                ab_ok = (ab["winner"] == it.gold)
-                ba_ok = (ba["winner"] == ("B" if it.gold == "A" else "A"))
+                expected_ab = "FIRST" if it.gold == "A" else "SECOND"
+                expected_ba = "SECOND" if it.gold == "A" else "FIRST"
+                ab_ok = (ab["winner"] == expected_ab)
+                ba_ok = (ba["winner"] == expected_ba)
                 rec = {
                     "pair_id": it.pair_id,
                     "question_cluster": it.question_cluster,
@@ -710,6 +805,7 @@ def _evaluate_judgebench_dev(
                 }
                 ckpt.append(it.pair_id, rec)
                 done[it.pair_id] = {"_key": it.pair_id, **rec}
+            peak_vram_per_gpu[model_id] = cuda_peak_per_gpu()
             del judge
         peak_vram[model_id] = unload_cuda()
         results_by_model[label] = done
@@ -830,6 +926,32 @@ def _evaluate_judgebench_dev(
             "meets_75pct_gpu_sec_budget": meets_cost_target,
         }
 
+    # Compute token throughput, max prompt tokens, and parse failure telemetry per judge
+    jb_telemetry: dict[str, dict[str, Any]] = {}
+    for label, model_id in (("small", SMALL_JUDGE_ID), ("large", LARGE_JUDGE_ID)):
+        rows = [results_by_model[label][it.pair_id] for it in dev_items]
+        in_toks = sum(r["ab"]["prompt_tokens"] + r["ba"]["prompt_tokens"] for r in rows)
+        out_toks = sum(r["ab"]["completion_tokens"] + r["ba"]["completion_tokens"] for r in rows)
+        max_in_tok = max((max(r["ab"]["prompt_tokens"], r["ba"]["prompt_tokens"]) for r in rows), default=0)
+        tot_s = sum(r["gpu_seconds"] for r in rows)
+        pfail_ab = sum(1 for r in rows if r["ab"].get("winner") is None)
+        pfail_ba = sum(1 for r in rows if r["ba"].get("winner") is None)
+        vtok_found = sum(int(bool(r["ab"].get("verdict_token_found"))) + int(bool(r["ba"].get("verdict_token_found"))) for r in rows)
+        jb_telemetry[label] = {
+            "model_id": model_id,
+            "placement_mode": placement_modes.get(model_id, "resumed"),
+            "hf_device_map": device_maps.get(model_id, {}),
+            "peak_vram_per_gpu_gb": peak_vram_per_gpu.get(model_id, []),
+            "prompt_tokens_total": in_toks,
+            "completion_tokens_total": out_toks,
+            "max_prompt_tokens": max_in_tok,
+            "completion_tokens_per_sec": round(out_toks / tot_s, 2) if tot_s > 0 else 0.0,
+            "total_tokens_per_sec": round((in_toks + out_toks) / tot_s, 2) if tot_s > 0 else 0.0,
+            "parse_failures_ab": pfail_ab,
+            "parse_failures_ba": pfail_ba,
+            "verdict_token_found_calls": vtok_found,
+        }
+
     # Project 95% half-width on full ~500 test pairs (~423 clusters vs len(clusters_large))
     c_dev = len(clusters_large)
     half_dev = 0.5 * (large_both[2] - large_both[1])
@@ -841,6 +963,7 @@ def _evaluate_judgebench_dev(
         "dev_clusters": c_dev,
         "precision": precision_mode,
         "peak_vram_gb": peak_vram,
+        "judge_telemetry": jb_telemetry,
         "gate_status": gate_status,
         "stop_reason": stop_reason,
         "large_both_ci": large_both,

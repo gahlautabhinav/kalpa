@@ -111,3 +111,34 @@ All main tables enforce **cold SHA-256 cache (`0%` hits), unique test items, and
 
 ### Commitment to Transparency
 Dev thresholds and their SHA-256 config hash are committed on `main` **before** running any test split. Every test prediction, GPU timing log, and all Win / Unclear / Loss verdicts will be published regardless of outcome.
+
+---
+
+## Amendment 1 (2026-12-27) — Dev Run 1 Fault Audit, RAGTruth Stop, & JudgeBench Rerun Specification
+
+### 1. Outcome & Fault Audit of Dev Run 1 (`55a8a91`)
+
+1. **Track B (`RAGTruth` Dev) — STOPPED (Unchanged Rules):**
+   - Clean Dev pool (`n = 213` across `36` source documents; `120` supported, `93` unsupported; `3` `incorrect_refusal` rows excluded from primary score and reported in robustness `53.99%`; `7` `implicit_true`-only rows checked in sensitivity `55.16%`):
+     - `Large Judge Only (Qwen2.5-7B-Instruct)`: Balanced Accuracy **`55.09%`** (`95% CI [50.72%, 60.00%]`), catching `18/93` unsupported responses and `109/120` supported responses at `5.726 s/item`. Fails the pre-registered Dev Competence Gate (`lower CI > 55%`) -> **`STOP_BELOW_CHANCE`**.
+     - `Small Judge Only (Qwen2.5-3B-Instruct)`: Balanced Accuracy **`54.23%`** (`95% CI [47.07%, 61.57%]`), `4.842 s/item`; `Large - Small = +0.86 pp` (`95% CI [-7.65, +9.95]`).
+     - Local verifiers (for reference only; track stopped): `MiniCheck-Flan-T5-Large` **`69.66%`** (`[62.46%, 75.90%]`, caught `73/93` unsupported, `0.480 s/item`); `DeBERTa-v3-small` **`55.67%`** (`[50.34%, 61.36%]`, `0.365 s/item`).
+   - **Verified Harness Faults on RAGTruth Dev Checkpoint (no judge swap performed; track remains STOPPED):**
+     - `logit_conf == 0.50` on all **`432/432`** judge calls (`216/216` Small, `216/216` Large). Under `Qwen2.5`'s BPE tokenizer, `SUPPORTED` encodes to `[50, 61140]` (`["S", "UPPORTED"]`) and `UNSUPPORTED` encodes to `[88673, 61140]` (`["UNS", "UPPORTED"]`); indexing `[-1]` compared shared suffix token `61140` against itself.
+     - Source context appeared twice inside **`72/216`** prompts (`prompt` field already contained the source text). Measured with the real `Qwen/Qwen2.5-3B-Instruct` tokenizer, **`0/216`** prompts (`0/213` clean; max length **`3,202`** tokens) exceeded the `3,584`-token cap, so **zero rows** were silently truncated on the right.
+
+2. **Track A (`JudgeBench` Dev Run 1) — SUPERSEDED:**
+   - Run 1 results (`n = 120` pairs, `90` clusters; faulty harness): `Large` both-order `44/120` = **`36.67%`** (`[27.87%, 45.53%]`, `(A,B)` `58.33%`, `(B,A)` `60.00%`); `Small` both-order `24/120` = **`20.00%`** (`[12.82%, 27.97%]`); `Large - Small = +16.67 pp` (`[+4.76, +28.33]`); `Small` emitted unparsed multiple-choice option letters (`E`, `C`, etc.) in **`47/240`** calls (`22` AB + `25` BA), `Large` in **`1/240`** calls; best Dev threshold `logit_conf < 0.95` routed `r = 80.0%` at `17.593 s/pair` vs `10.885 s/pair` (`> 75%` budget).
+   - Commit `55a8a91` (`benchmarks/dev_thresholds.json`, `thresholds_sha256: 9c154de...`) is formally **marked `SUPERSEDED`**.
+
+### 2. Fixed Harness & Single Allowed JudgeBench Dev Rerun
+
+Only **Track A (`JudgeBench` Dev, `120` pairs / `90` clusters, `seed = 42`)** is permitted **one** Dev rerun, keeping the **same models** (`Qwen/Qwen2.5-3B-Instruct`, `Qwen/Qwen2.5-7B-Instruct`), **same gates** (`Large` both-order lower 95% CI `> 25%`; `Large - Small > 0` with lower CI `> 0`), **same `<= 75%` GPU-second budget**, and **same Test margin (`delta_A = 2.0 pp`)**:
+
+1. **Non-clashing labels (`FIRST` / `SECOND`):** Prompts label candidates `FIRST RESPONSE` and `SECOND RESPONSE` instead of `A` / `B` (preventing collisions with MMLU-Pro options `A–J`) and explicitly instruct the judge not to solve or answer the underlying question itself.
+2. **First differing verdict token (`first_differing_token_ids`):** Logit margin is extracted at the verdict's **first differing token** (`FIRST` -> `[67792]` vs `SECOND` -> `[98204]`; and fixed for `SUPPORTED` `[50]` vs `UNSUPPORTED` `[88673]`), guarded by an automated test with the real Qwen2.5 tokenizer that fails if any label pair shares the compared token.
+3. **Verdict-only output (`max_new_tokens = 16`):** Both `3B` and `7B` output strictly `{"verdict": "FIRST"}` or `{"verdict": "SECOND"}` with no written reasoning or prose confidence.
+4. **Uniform fp16 + single-GPU fit + warmup + throughput logging:** Both models load in uniform `torch.float16` (`3B` placed on single GPU `cuda:0` via `device_map={"": 0}` since its fp16 footprint + KV headroom fits inside one `T4`; `7B` sharded via `device_map="auto"` across `T4 x2`), execute 2 untimed warmup calls prior to timing, and log `hf_device_map`, per-GPU peak VRAM, prompt/completion tokens, and `tokens/sec`.
+5. **Fail fast on truncation:** `truncation=True` is removed; any prompt exceeding `max_prompt_tokens` (`min(max_position_embeddings - 16, 16384)`) raises `RuntimeError` immediately.
+
+**One-Rerun Stop Rule:** If any Dev gate fails OR no confidence threshold meets `<= 75%` GPU-seconds on this rerun, JudgeBench stops immediately and the Dev outcome is published as-is. If gates pass and budget is met, new Dev thresholds and their SHA-256 are frozen for user sign-off prior to any Test evaluation.
