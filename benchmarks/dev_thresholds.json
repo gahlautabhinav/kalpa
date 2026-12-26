@@ -1,0 +1,15 @@
+{
+  "judgebench": {
+    "escalation_rate_r": 0.8,
+    "gate_status": "PASS",
+    "meets_75pct_gpu_sec_budget": false,
+    "tuned_threshold_logit_conf": 0.95
+  },
+  "precision_mode": "fp16_uniform",
+  "protocol_sha256": "474e99c5959132d5f37032c7a19906d1bf8d192f43e5a2402062b5801261eea4",
+  "ragtruth": {
+    "gate_status": "STOP_BELOW_CHANCE",
+    "stop_reason": "No Verdict (Dev Baseline Below 55% Balanced Accuracy Competence)",
+    "variants": {}
+  }
+}
