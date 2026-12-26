@@ -31,8 +31,8 @@ def _build_span_depth_map(spans: list[TraceSpan]) -> list[tuple[TraceSpan, int]]
 def generate_html_dashboard(run: EvalRun, diff: RunDiff | None = None) -> str:
     """Generate a single-file, zero-truncation interactive HTML telemetry dashboard."""
     econ = run.economy
-    total_asserts = max(1, econ.tier1_count + econ.tier2_count + econ.tier3_count)
-    t1_pct = round(econ.tier1_count / total_asserts * 100.0, 1)
+    total_asserts = max(1, econ.tier1_count + econ.tier1_5_count + econ.tier2_count + econ.tier3_count)
+    t1_pct = round((econ.tier1_count + econ.tier1_5_count) / total_asserts * 100.0, 1)
     t2_pct = round(econ.tier2_count / total_asserts * 100.0, 1)
     t3_pct = round(econ.tier3_count / total_asserts * 100.0, 1)
 
@@ -87,7 +87,11 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
             tier_short = (
                 "T1 Deterministic"
                 if a.tier_used == AssertionTier.TIER1_DETERMINISTIC
-                else ("T2 Fast Judge" if a.tier_used == AssertionTier.TIER2_FAST_JUDGE else "T3 Heavy Judge")
+                else (
+                    "T1.5 Local Grounding"
+                    if a.tier_used == AssertionTier.TIER1_5_LOCAL_GROUNDING
+                    else ("T2 Fast Judge" if a.tier_used == AssertionTier.TIER2_FAST_JUDGE else "T3 Heavy Judge")
+                )
             )
             a_cls = "pill-pass" if a.passed else "pill-fail"
             esc_html = (
@@ -440,7 +444,7 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
       <div class="kpi">
         <div class="kpi-label">Tier Escalations</div>
         <div class="kpi-val">{econ.escalations_count}</div>
-        <div class="kpi-sub">T1: {econ.tier1_count} · T2: {econ.tier2_count} · T3: {econ.tier3_count}{f" · {econ.adaptive_trials_saved} SPRT saved" if econ.adaptive_trials_saved else ""}</div>
+        <div class="kpi-sub">T1: {econ.tier1_count} · T1.5: {econ.tier1_5_count} · T2: {econ.tier2_count} · T3: {econ.tier3_count}{f" · {econ.adaptive_trials_saved} SPRT saved" if econ.adaptive_trials_saved else ""}</div>
       </div>
     </section>
 

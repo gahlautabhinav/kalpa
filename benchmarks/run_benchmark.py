@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -12,7 +13,7 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
-from kalpa.config import KalpaConfig
+from kalpa.config import KalpaConfig, load_dotenv_if_present
 from kalpa.core.assertions import assertion_session
 from kalpa.core.runner import EvalContext
 from kalpa.core.tracer import trace_session
@@ -173,7 +174,7 @@ async def _run_strategy(
                         },
                     ],
                     temperature=0.0,
-                    max_tokens=256,
+                    max_tokens=2048,
                 )
                 req = str(case.expected["required"])
                 forb = str(case.expected["forbidden"])
@@ -472,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--out-dir", type=Path, default=Path("benchmarks/results"))
     args = parser.parse_args(argv)
+    load_dotenv_if_present()
 
     if args.mode == "mock":
         agent_model = args.agent_model or "mock://support-agent-v1"
@@ -479,10 +481,14 @@ def main(argv: list[str] | None = None) -> int:
         judge_heavy = args.judge_heavy or "mock://judge-heavy"
         naive_judge = args.naive_judge or "mock://judge-heavy"
     else:
-        agent_model = args.agent_model or "deepseek://deepseek-chat"
-        judge_fast = args.judge_fast or "deepseek://deepseek-chat"
-        judge_heavy = args.judge_heavy or "deepseek://deepseek-reasoner"
-        naive_judge = args.naive_judge or "openai://gpt-4o"
+        agent_model = args.agent_model or os.getenv("KALPA_MODEL") or "openrouter://nvidia/nemotron-3.5-lightning:free"
+        judge_fast = args.judge_fast or os.getenv("KALPA_JUDGE_FAST_MODEL") or "openrouter://nvidia/nemotron-3.5-lightning:free"
+        judge_heavy = (
+            args.judge_heavy
+            or os.getenv("KALPA_JUDGE_HEAVY_MODEL")
+            or "openrouter://nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        )
+        naive_judge = args.naive_judge or judge_heavy
 
     reports = asyncio.run(
         run_benchmark_suite(

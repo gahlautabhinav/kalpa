@@ -898,6 +898,7 @@ class EvalRunner:
         )
 
         tier1 = 0
+        tier1_5 = 0
         tier2 = 0
         tier3 = 0
         escalations = 0
@@ -905,6 +906,8 @@ class EvalRunner:
             for a in r.assertions:
                 if a.tier_used == AssertionTier.TIER1_DETERMINISTIC:
                     tier1 += 1
+                elif a.tier_used == AssertionTier.TIER1_5_LOCAL_GROUNDING:
+                    tier1_5 += 1
                 elif a.tier_used == AssertionTier.TIER2_FAST_JUDGE:
                     tier2 += 1
                 elif a.tier_used == AssertionTier.TIER3_HEAVY_JUDGE:
@@ -929,6 +932,7 @@ class EvalRunner:
             cache_misses=cache.misses,
             cache_hit_rate=hit_rate,
             tier1_count=tier1,
+            tier1_5_count=tier1_5,
             tier2_count=tier2,
             tier3_count=tier3,
             escalations_count=escalations,

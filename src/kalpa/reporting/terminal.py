@@ -26,6 +26,8 @@ def _format_tiers(tiers: list[AssertionTier]) -> str:
     for t in tiers:
         if t == AssertionTier.TIER1_DETERMINISTIC:
             labels.append("T1")
+        elif t == AssertionTier.TIER1_5_LOCAL_GROUNDING:
+            labels.append("T1.5")
         elif t == AssertionTier.TIER2_FAST_JUDGE:
             labels.append("T2")
         else:
@@ -120,8 +122,8 @@ def render_run_report(run: EvalRun, *, console: Console | None = None) -> None:
         f"misses={econ.cache_misses}",
     )
     econ_table.add_row(
-        "3-Tier Judge Routing",
-        f"T1:{econ.tier1_count} | T2:{econ.tier2_count} | T3:{econ.tier3_count}",
+        "Tier Judge Routing",
+        f"T1:{econ.tier1_count} | T1.5:{econ.tier1_5_count} | T2:{econ.tier2_count} | T3:{econ.tier3_count}",
         f"escalations={econ.escalations_count}",
     )
     econ_table.add_row(

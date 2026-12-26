@@ -32,6 +32,10 @@ class EconomyConfig(BaseModel):
     symmetric_pairwise: bool = False
     adaptive_trials: bool = False
     target_reliability: float = 0.999
+    grounding_backend: str = "auto"
+    grounding_model: str = "cross-encoder/nli-deberta-v3-small"
+    grounding_low_threshold: float = 0.35
+    grounding_high_threshold: float = 0.75
     offpeak_rate_multiplier: float = 0.5
     offpeak_start_utc: str = "16:30"
     offpeak_end_utc: str = "00:30"
@@ -56,6 +60,15 @@ class ProviderConfig(BaseModel):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
 
 
+class ComplianceConfig(BaseModel):
+    """Compliance vault, attestation signing, and calibration drift monitoring."""
+
+    signing_algorithm: str = "hmac-sha256"
+    key_id: str = "kalpa-org-default"
+    max_sensitivity_drop: float = 0.05
+    max_specificity_drop: float = 0.05
+
+
 class KalpaConfig(BaseModel):
     """Top-level configuration resolved from defaults, kalpa.toml, and environment variables."""
 
@@ -65,6 +78,7 @@ class KalpaConfig(BaseModel):
     providers: ProviderConfig = Field(default_factory=ProviderConfig)
     economy: EconomyConfig = Field(default_factory=EconomyConfig)
     gate: GateConfig = Field(default_factory=GateConfig)
+    compliance: ComplianceConfig = Field(default_factory=ComplianceConfig)
 
 
 DEFAULT_TOML_TEMPLATE = """# Kalpa configuration (optional — zero-config defaults work out of the box)
@@ -116,9 +130,44 @@ def _parse_bool_env(val: str | None) -> bool | None:
     return None
 
 
+def load_dotenv_if_present(
+    project_root: Path | None = None,
+    dotenv_path: Path | None = None,
+) -> Path | None:
+    """Load key=value pairs from a local .env file without overriding existing env vars."""
+    root = project_root or Path.cwd()
+    env_file = dotenv_path or (root / ".env")
+    if not env_file.is_file():
+        return None
+
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        val = raw_val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        if not val:
+            continue
+        os.environ.setdefault(key, val)
+
+    return env_file
+
+
 def load_config(project_root: Path | None = None, config_path: Path | None = None) -> KalpaConfig:
     """Load kalpa configuration from kalpa.toml (if present) and environment overrides."""
     root = project_root or Path.cwd()
+    load_dotenv_if_present(project_root=root)
     toml_file = config_path or (root / "kalpa.toml")
 
     raw_data: dict[str, Any] = {}

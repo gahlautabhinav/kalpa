@@ -61,7 +61,7 @@ def generate_pr_markdown(diff: RunDiff, candidate_run: EvalRun | None = None) ->
                 "| :--- | :--- |",
                 f"| Schedule | {schedule} |",
                 f"| SHA-256 Cache Hit Rate | {econ.cache_hit_rate:.1f}% ({econ.cache_hits} hits / {econ.cache_misses} misses) |",
-                f"| 3-Tier Judge Routing | T1: {econ.tier1_count} · T2: {econ.tier2_count} · T3: {econ.tier3_count} ({econ.escalations_count} escalated) |",
+                f"| Tier Judge Routing | T1: {econ.tier1_count} · T1.5: {econ.tier1_5_count} · T2: {econ.tier2_count} · T3: {econ.tier3_count} ({econ.escalations_count} escalated) |",
                 f"| Actual vs Naive Credits | {econ.actual_credits:.4f} vs {econ.naive_credits:.4f} |",
                 f"| **Total Cost Savings** | **{econ.saved_credits:.4f} credits ({econ.savings_pct:.1f}%)** |",
             ]

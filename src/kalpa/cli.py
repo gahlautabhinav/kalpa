@@ -10,6 +10,16 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from kalpa.compliance.vault import (
+    check_calibration_drift,
+    export_compliance_report,
+    generate_signing_keypair,
+    load_calibration_history,
+    resolve_signing_key_bytes,
+    save_calibration_history,
+    sign_attestation,
+    verify_attestation_signature,
+)
 from kalpa.config import DEFAULT_TOML_TEMPLATE, KalpaConfig, load_config
 from kalpa.core.runner import EvalRunner
 from kalpa.diff.bisect import bisect_runs_case
@@ -36,7 +46,11 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 baseline_app = typer.Typer(help="Manage named baseline runs in local SQLite storage.")
+compliance_app = typer.Typer(
+    help="Enterprise compliance vault: keygen, signed attestations, calibration drift, audit export."
+)
 app.add_typer(baseline_app, name="baseline")
+app.add_typer(compliance_app, name="compliance")
 
 console = Console()
 
@@ -116,6 +130,10 @@ def run(
         bool,
         typer.Option("--cache/--no-cache", help="Enable or bypass SHA-256 content cache."),
     ] = True,
+    grounding_backend: Annotated[
+        str | None,
+        typer.Option("--grounding-backend", help="Tier-1.5 local grounding backend: auto|transformers|mock|off."),
+    ] = None,
     concurrency: Annotated[
         int | None, typer.Option("--concurrency", "-c", help="Max concurrent eval cases.")
     ] = None,
@@ -157,6 +175,8 @@ def run(
 ) -> None:
     """Discover and execute @eval_test suites with tracing, caching, and 3-tier judging."""
     cfg, db = _resolve_db()
+    if grounding_backend is not None:
+        cfg.economy.grounding_backend = grounding_backend
     runner = EvalRunner(config=cfg, db=db)
 
     try:
@@ -340,9 +360,22 @@ def attest(
     verify: Annotated[
         Path | None, typer.Option("--verify", "-v", help="Verify an existing RunAttestation JSON.")
     ] = None,
+    sign: Annotated[
+        bool, typer.Option("--sign", help="Attach HMAC-SHA256 or Ed25519 signature envelope.")
+    ] = False,
+    alg: Annotated[
+        str, typer.Option("--alg", help="Signing algorithm when --sign is set (hmac-sha256|ed25519).")
+    ] = "hmac-sha256",
+    key_file: Annotated[
+        Path | None, typer.Option("--key-file", "-k", help="Signing private key / public verify key file.")
+    ] = None,
+    verify_sig: Annotated[
+        bool, typer.Option("--verify-sig", help="Also cryptographically verify signature on --verify.")
+    ] = False,
 ) -> None:
-    """Generate or cryptographically verify a SHA-256 Merkle run attestation."""
-    _cfg, db = _resolve_db()
+    """Generate, sign, or cryptographically verify a SHA-256 Merkle run attestation."""
+    cfg, db = _resolve_db()
+    vault_keys_dir = cfg.db_path.parent / "keys"
 
     if verify is not None:
         if not verify.exists():
@@ -351,6 +384,23 @@ def attest(
         attestation = RunAttestation.model_validate_json(verify.read_text(encoding="utf-8"))
         stored_run = db.get_run(attestation.run_id)
         ok, errors = verify_attestation(attestation, run=stored_run)
+        sig_msg = "unsigned"
+        if verify_sig or attestation.signature is not None and key_file is not None:
+            try:
+                k_bytes = resolve_signing_key_bytes(
+                    key_file,
+                    default_dir=vault_keys_dir,
+                    algorithm=attestation.signature.algorithm if attestation.signature else None,
+                    public=True,
+                )
+                s_ok, sig_msg = verify_attestation_signature(attestation, key_bytes=k_bytes)
+                if not s_ok:
+                    ok = False
+                    errors.append(sig_msg)
+            except Exception as exc:
+                ok = False
+                errors.append(f"Signature check error: {exc}")
+
         if ok:
             console.print(
                 Panel(
@@ -358,7 +408,8 @@ def attest(
                     f"Run ID: {attestation.run_id}\n"
                     f"Merkle Root: {attestation.merkle_root}\n"
                     f"Leaves Verified: {attestation.leaf_count} (all inclusion proofs valid)\n"
-                    f"Run DB Cross-Check: {'matched stored run' if stored_run else 'standalone proof verified'}",
+                    f"Run DB Cross-Check: {'matched stored run' if stored_run else 'standalone proof verified'}\n"
+                    f"Signature: {sig_msg}",
                     title="Merkle Verification",
                     border_style="green",
                 )
@@ -376,19 +427,35 @@ def attest(
 
     target_run = _resolve_run(db, run_id)
     attestation = create_attestation(target_run)
+    if sign:
+        k_bytes = resolve_signing_key_bytes(
+            key_file, default_dir=vault_keys_dir, algorithm=alg, public=False
+        )
+        attestation = sign_attestation(
+            attestation,
+            key_bytes=k_bytes,
+            algorithm=alg,
+            key_id=cfg.compliance.key_id,
+        )
     att_id = f"att_{uuid.uuid4().hex[:12]}"
     db.save_attestation(att_id, attestation)
 
     out_path = out or Path("kalpa-attestation.json")
     out_path.write_text(attestation.model_dump_json(indent=2), encoding="utf-8")
 
+    sig_line = (
+        f"Signature: {attestation.signature.algorithm} ({attestation.signature.key_id})\n"
+        if attestation.signature
+        else "Signature: unsigned (pass --sign to authenticate)\n"
+    )
     console.print(
         Panel(
             f"[bold green]Merkle Attestation Generated[/bold green]\n"
             f"Run ID: {attestation.run_id}\n"
             f"Merkle Root: {attestation.merkle_root}\n"
             f"Manifest SHA-256: {attestation.manifest_sha256}\n"
-            f"Leaves & Proofs: {attestation.leaf_count}\n"
+            + sig_line
+            + f"Leaves & Proofs: {attestation.leaf_count}\n"
             f"Saved To: {out_path}",
             title="Kalpa Attestation",
             border_style="cyan",
@@ -511,6 +578,7 @@ def calibrate(
         cal_path = cfg.db_path.parent / "calibration.json"
         cal_path.parent.mkdir(parents=True, exist_ok=True)
         cal_path.write_text(cert.model_dump_json(indent=2), encoding="utf-8")
+        save_calibration_history(cfg.db_path.parent / "vault", cert)
 
     console.print(
         Panel(
@@ -577,3 +645,104 @@ def bisect(
             border_style="cyan",
         )
     )
+
+
+@compliance_app.command("keygen")
+def compliance_keygen(
+    alg: Annotated[
+        str, typer.Option("--alg", help="Key algorithm: hmac-sha256 or ed25519.")
+    ] = "hmac-sha256",
+    key_id: Annotated[str, typer.Option("--key-id", help="Key identifier string.")] = "kalpa-org-default",
+    out_dir: Annotated[
+        Path | None, typer.Option("--out-dir", help="Output key directory (defaults to .kalpa/keys).")
+    ] = None,
+) -> None:
+    """Generate cryptographic signing keys for enterprise attestation signing."""
+    cfg, _db = _resolve_db()
+    target_dir = out_dir or (cfg.db_path.parent / "keys")
+    priv_path, pub_path = generate_signing_keypair(target_dir, algorithm=alg, key_id=key_id)
+    msg = f"Algorithm: {alg}\nPrivate / Secret Key: [cyan]{priv_path}[/cyan]"
+    if pub_path is not None:
+        msg += f"\nPublic Verify Key: [green]{pub_path}[/green]"
+    console.print(Panel(msg, title="Kalpa Signing Key Generated", border_style="green"))
+
+
+@compliance_app.command("drift")
+def compliance_drift(
+    judge_model: Annotated[
+        str | None, typer.Option("--judge-model", help="Optional judge model filter.")
+    ] = None,
+) -> None:
+    """Check org calibration vault history for judge Sensitivity/Specificity drift."""
+    cfg, _db = _resolve_db()
+    vault_dir = cfg.db_path.parent / "vault"
+    history = load_calibration_history(vault_dir, judge_model=judge_model)
+    if not history:
+        console.print("[yellow]No calibration records found in vault. Run 'kalpa calibrate' first.[/yellow]")
+        raise typer.Exit(code=1)
+    latest = history[-1]
+    alert = check_calibration_drift(
+        vault_dir,
+        latest,
+        max_sens_drop=cfg.compliance.max_sensitivity_drop,
+        max_spec_drop=cfg.compliance.max_specificity_drop,
+    )
+    style = "red" if alert.drifted else "green"
+    console.print(
+        Panel(
+            f"Judge: [cyan]{alert.judge_model}[/cyan] (records={len(history)})\n"
+            f"Baseline Sens/Spec: {alert.baseline_sensitivity:.3f} / {alert.baseline_specificity:.3f}\n"
+            f"Current  Sens/Spec: {alert.current_sensitivity:.3f} / {alert.current_specificity:.3f}\n"
+            f"Status: [bold {style}]{alert.reason}[/bold {style}]",
+            title="Kalpa Judge Calibration Drift Monitor",
+            border_style=style,
+        )
+    )
+    if alert.drifted:
+        raise typer.Exit(code=1)
+
+
+@compliance_app.command("export")
+def compliance_export(
+    run_id: Annotated[str | None, typer.Argument(help="Run ID to export (defaults to latest run).")] = None,
+    attestation_file: Annotated[
+        Path | None, typer.Option("--attestation", "-a", help="Optional existing signed RunAttestation JSON.")
+    ] = None,
+    key_file: Annotated[
+        Path | None, typer.Option("--key-file", "-k", help="Optional verification key for signature check.")
+    ] = None,
+    out: Annotated[
+        Path, typer.Option("--out", "-o", help="Output compliance HTML dossier path.")
+    ] = Path("kalpa-compliance-audit.html"),
+) -> None:
+    """Export zero-truncation EU AI Act / SOC2 compliance audit HTML dossier."""
+    cfg, db = _resolve_db()
+    target_run = _resolve_run(db, run_id)
+    if attestation_file is not None and attestation_file.exists():
+        att = RunAttestation.model_validate_json(attestation_file.read_text(encoding="utf-8"))
+    else:
+        att = create_attestation(target_run)
+
+    sig_verified: bool | None = None
+    sig_msg = "Unsigned attestation"
+    if att.signature is not None:
+        try:
+            k_bytes = resolve_signing_key_bytes(
+                key_file,
+                default_dir=cfg.db_path.parent / "keys",
+                algorithm=att.signature.algorithm,
+                public=True,
+            )
+            sig_verified, sig_msg = verify_attestation_signature(att, key_bytes=k_bytes)
+        except Exception as exc:
+            sig_verified = False
+            sig_msg = f"Signed ({att.signature.algorithm}), key unavailable: {exc}"
+
+    html_doc = export_compliance_report(
+        run=target_run,
+        attestation=att,
+        sig_verified=sig_verified,
+        sig_message=sig_msg,
+    )
+    out.write_text(html_doc, encoding="utf-8")
+    console.print(f"[green]Compliance audit dossier written to {out}[/green]")

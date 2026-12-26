@@ -114,14 +114,23 @@ class OpenAICompatProvider:
         json_body: dict[str, Any],
     ) -> dict[str, Any]:
         retries = max(1, self.config.providers.max_retries)
+        rate_limit_retries = max(retries, 5)
         timeout = self.config.providers.timeout_seconds
         last_exc: Exception | None = None
 
         async with httpx.AsyncClient(timeout=timeout) as client:
-            for attempt in range(retries):
+            for attempt in range(rate_limit_retries):
                 try:
                     resp = await client.request(method, url, headers=headers, json=json_body)
-                    if resp.status_code in {429, 500, 502, 503, 504} and attempt < retries - 1:
+                    if resp.status_code == 429 and attempt < rate_limit_retries - 1:
+                        retry_after_raw = resp.headers.get("Retry-After")
+                        try:
+                            wait_s = float(retry_after_raw) if retry_after_raw else 2.5 * (2**attempt)
+                        except ValueError:
+                            wait_s = 2.5 * (2**attempt)
+                        await asyncio.sleep(min(25.0, max(1.0, wait_s)))
+                        continue
+                    if resp.status_code in {500, 502, 503, 504} and attempt < retries - 1:
                         await asyncio.sleep(0.5 * (2**attempt))
                         continue
                     resp.raise_for_status()
@@ -129,13 +138,19 @@ class OpenAICompatProvider:
                     if not isinstance(data, dict):
                         raise ValueError(f"Expected JSON object from {url}, got {type(data).__name__}")
                     return data
-                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                except httpx.HTTPStatusError as exc:
+                    last_exc = exc
+                    if exc.response.status_code not in {429, 500, 502, 503, 504}:
+                        raise
+                    if attempt >= rate_limit_retries - 1:
+                        raise
+                except httpx.TransportError as exc:
                     last_exc = exc
                     if attempt < retries - 1:
                         await asyncio.sleep(0.5 * (2**attempt))
                         continue
                     raise
-        raise RuntimeError(f"Provider request failed after {retries} attempts: {last_exc}")
+        raise RuntimeError(f"Provider request failed after {rate_limit_retries} attempts: {last_exc}")
 
     async def _complete_openai_compat(
         self,

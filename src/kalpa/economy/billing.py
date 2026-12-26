@@ -34,6 +34,10 @@ MODEL_PRICING_TABLE: dict[str, ModelPricing] = {
     "claude-3-5-sonnet-latest": ModelPricing(3.00, 0.30, 15.00),
     "gemini-2.5-flash": ModelPricing(0.15, 0.0375, 0.60),
     "gemini-2.5-pro": ModelPricing(1.25, 0.31, 10.00),
+    "Qwen/Qwen2.5-1.5B-Instruct": ModelPricing(0.05, 0.015, 0.15),
+    "Qwen/Qwen2.5-3B-Instruct": ModelPricing(0.10, 0.03, 0.30),
+    "Qwen/Qwen2.5-7B-Instruct": ModelPricing(0.30, 0.08, 0.90),
+    "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B": ModelPricing(0.55, 0.14, 2.19),
     "ollama": ModelPricing(0.0, 0.0, 0.0),
 }
 

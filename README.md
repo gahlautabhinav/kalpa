@@ -46,6 +46,24 @@ All numbers below are directly reproducible in <3 seconds with zero API keys usi
 
 *Note: Numbers above reflect deterministic offline `mock://` simulations using DeepSeek-aligned credit weights in [`src/kalpa/economy/billing.py`](src/kalpa/economy/billing.py) (`1` credit = `$0.001` USD equivalent).*
 
+### Verified Real-Model Empirical Benchmarks (Kaggle Tesla T4 & OpenRouter Live)
+
+Executed on real open-weights and live cloud models with [`cross-encoder/nli-deberta-v3-small`](src/kalpa/economy/grounding.py) (Tier 1.5 local neural NLI) and [`benchmarks/kaggle/run_kalpa_gpu.py`](benchmarks/kaggle/run_kalpa_gpu.py):
+
+- **Kaggle `Tesla T4` GPU — 30-Case 4-Strategy Matrix** (`Qwen/Qwen2.5-1.5B-Instruct` agent/fast judge -> `Qwen/Qwen2.5-3B-Instruct` heavy judge, `60%` CI repeat ratio):
+
+| Strategy | T1 / T1.5 / T2 / T3 | Cache Hit Rate | Credits | Cost Saved | Wall Time | Speedup |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `A. Naive` (Uncached Tier-3 3B Peak) | `0 / 0 / 0 / 60` | `0.0%` | `3.6991` | `0.0%` | `363.8s` | `1.0x` |
+| `B. Kalpa Tiered` (Cold Cache, Peak) | `60 / 0 / 12 / 18` | `0.0%` | `2.2837` | **38.3%** | `289.2s` | `1.3x` |
+| `C. Kalpa Tiered + SHA-256 Cache` (Peak) | `60 / 0 / 12 / 18` | `60.3%` | `0.9026` | **75.6%** | `115.7s` | **3.1x** |
+| `D. Kalpa Full Playbook` (Cache + Off-Peak `0.5x`) | `60 / 0 / 12 / 18` | `60.3%` | `0.4513` | **87.8%** | `115.9s` | **3.1x** |
+
+*Note on `73.3%` A-vs-B verdict agreement: Tier-1 deterministic gates strictly enforced required policy/ticket tokens (`14/30` passed), flagging 8 formatting/policy violations that Naive `Qwen2.5-3B` LLM-only judging silently passed (`22/30`).*
+
+- **Kaggle `Tesla T4` 12-Case RAG Groundedness (`nli-deberta-v3-small` + Selective Escalation):** **`9/12` (`75%`)** resolved locally at **$0.00**, **`91.7%` (`11/12`)** gold label accuracy, **`96.2%` credit savings** (`0.02435` vs `0.645` naive credits), plus verified `Ed25519` Merkle attestation and `4`-probe causal span bisection.
+- **OpenRouter Live API Benchmark (`benchmarks/live_sota_eval.py --mode live`):** Using `nvidia/nemotron-3.5-lightning:free` + `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` + local `nli-deberta-v3-small` (`51.5s`): **`2/2` (`100%`)** AST checks at `0.0` credits, **`3/3` (`100%`)** grounding accuracy with **`58.1%` cost savings** (`2/3` resolved locally at Tier 1.5, multi-hop synthesis selectively escalated), and **`6/6` (`pass^k = 1.0`)** live rollouts.
+
 ```mermaid
 xychart-beta
     title "Evaluation Cost per 12-Case Run (Credits)"
@@ -366,13 +384,14 @@ require_statistical_significance = false
 ## CLI & TUI Reference
 
 - `kalpa init [--force] [--with-config/--no-config]` — Initialize `.kalpa/` SQLite WAL workspace and starter `kalpa.toml`
-- `kalpa run [TARGET] [--model] [--judge-fast] [--judge-heavy] [--trials/-k] [--adaptive/--no-adaptive] [--target-reliability] [--temp] [--offpeak/--peak] [--no-cache] [--concurrency] [--tag] [--save-baseline] [--baseline-name] [--html] [--json-out] [--strict]` — Discover and run `@eval_test` suites (with adaptive sequential `pass^k`, Doubly-Calibrated CIs, and `TRAIL` trace diagnostics)
+- `kalpa run [TARGET] [--model] [--judge-fast] [--judge-heavy] [--grounding-backend auto|transformers|mock|off] [--trials/-k] [--adaptive/--no-adaptive] [--target-reliability] [--temp] [--offpeak/--peak] [--no-cache] [--concurrency] [--tag] [--save-baseline] [--baseline-name] [--html] [--json-out] [--strict]` — Discover and run `@eval_test` suites (with Tier-1.5 local neural grounding, adaptive sequential `pass^k`, Doubly-Calibrated CIs, and `TRAIL` trace diagnostics)
 - `kalpa baseline [set <run_id> | show | list] [--name]` — Manage named baselines in SQLite
 - `kalpa diff [BASELINE] [CANDIDATE] [--ci] [--stat-gate] [--markdown] [--html]` — Case-by-case regression diff, Miller 95% paired CIs, McNemar test, & CI quality gate
 - `kalpa bisect <CASE_ID> [--baseline] [--candidate] [--target] [--json-out]` — Counterfactually bisect baseline vs candidate trace spans to isolate causal regression step in $O(\log S)$ probes
 - `kalpa calibrate --dataset <gold.jsonl> [--alpha 0.15] [--delta 0.05] [--judge-model] [--save/--no-save]` — Compute & save a Trust-or-Escalate conformal calibration + Rogan-Gladen confusion certificate into `.kalpa/calibration.json`
 - `kalpa credits [--run-id] [--limit]` — DeepSeek unit-economics & credit savings ledger
-- `kalpa attest [RUN_ID] [--out] [--verify]` — Generate or cryptographically verify SHA-256 Merkle run attestations (embedding statistical & calibration certificates)
+- `kalpa attest [RUN_ID] [--out] [--verify] [--sign] [--alg hmac-sha256|ed25519] [--key-file] [--verify-sig]` — Generate, sign, or cryptographically verify SHA-256 Merkle run attestations (embedding statistical & calibration certificates)
+- `kalpa compliance [keygen | drift | export]` — Generate org signing keys, detect calibration drift in `.kalpa/vault/`, and export zero-truncation EU AI Act / SOC2 compliance HTML audit dossiers
 - `kalpa report [RUN_ID] [--diff-baseline] [--out]` — Generate single-file interactive HTML telemetry dashboard
 - `kalpa tui [RUN_ID]` — Launch interactive keyboard-driven TUI:
   - `1`–`5`: Filter `All` / `Passed` / `Failed` / `Escalated` / `Cached`

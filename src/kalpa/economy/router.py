@@ -15,6 +15,7 @@ from kalpa.core.trace_analyzer import analyze_trace
 from kalpa.economy.billing import CreditCalculator
 from kalpa.economy.cache import ContentAddressableCache
 from kalpa.economy.calibration import build_simulated_annotator_prompts
+from kalpa.economy.grounding import resolve_grounding_backend
 from kalpa.models import (
     AssertionOutcome,
     AssertionTier,
@@ -479,7 +480,7 @@ class JudgeRouter:
             messages,
             model=judge_model,
             temperature=0.0,
-            max_tokens=256,
+            max_tokens=2048,
             logprobs=self.config.economy.use_logprobs,
             top_logprobs=5 if self.config.economy.use_logprobs else None,
         )
@@ -490,7 +491,7 @@ class JudgeRouter:
             else (None, None)
         )
         if lp_conf is not None and not persona_instruction:
-            confidence = round(0.5 * confidence + 0.5 * lp_conf, 4)
+            confidence = round(0.75 * confidence + 0.25 * lp_conf, 4)
 
         actual_credits = self.billing.compute_tokens_cost(
             judge_model, resp.usage, apply_offpeak=True, ignore_cached_discount=False
@@ -551,8 +552,27 @@ class JudgeRouter:
             raw_claims = [target_text]
 
         fast_model = self.config.providers.judge_fast_model
+        heavy_model = self.config.providers.judge_heavy_model
+        grounding_backend = resolve_grounding_backend(self.config)
+        econ = self.config.economy
 
         async def _check_claim(claim: str) -> tuple[bool, float, float, float, CreditLedgerEntry, bool]:
+            if grounding_backend is not None and spec.context.strip():
+                gs = grounding_backend.score_entailment(claim, spec.context)
+                if gs.confidence >= 0.60 and (
+                    gs.score >= econ.grounding_high_threshold
+                    or gs.score <= econ.grounding_low_threshold
+                ):
+                    naive = self.billing.estimate_naive_judge_credits(heavy_model)
+                    ent = self.billing.make_ledger_entry(
+                        run_id=run_id,
+                        category="tier1_5_grounding",
+                        model=gs.model_name,
+                        actual_credits=0.0,
+                        naive_credits=naive,
+                        details={"claim": claim[:80], "score": gs.score, "backend": gs.backend},
+                    )
+                    return gs.score >= spec.threshold, gs.score, 0.0, naive, ent, False
             sub_spec = spec.model_copy(update={"target_text": claim, "kind": "groundedness"})
             sc, _cf, _rs, hit, cr, nv, ent, _lp = await self._invoke_judge_model(
                 judge_model=fast_model,
@@ -650,6 +670,51 @@ class JudgeRouter:
         heavy_model = self.config.providers.judge_heavy_model
         econ = self.config.economy
 
+        # Tier 1.5 Local Neural Grounding (MiniCheck-style) when backend is active
+        target_text = spec.target_text if spec.target_text is not None else case_output
+        t15_escalation_note: str | None = None
+        if spec.kind == "groundedness" and spec.force_tier is None and spec.context.strip():
+            g_backend = resolve_grounding_backend(self.config)
+            if g_backend is not None:
+                gs = g_backend.score_entailment(target_text, spec.context)
+                naive_g = self.billing.estimate_naive_judge_credits(heavy_model)
+                if gs.confidence >= 0.60 and (
+                    gs.score >= econ.grounding_high_threshold
+                    or gs.score <= econ.grounding_low_threshold
+                ):
+                    g_entry = self.billing.make_ledger_entry(
+                        run_id=run_id,
+                        category="tier1_5_grounding",
+                        model=gs.model_name,
+                        actual_credits=0.0,
+                        naive_credits=naive_g,
+                        details={"assertion": spec.name, "score": gs.score, "backend": gs.backend},
+                    )
+                    entries.append(g_entry)
+                    elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                    return (
+                        AssertionOutcome(
+                            assertion_id=spec.assertion_id,
+                            name=spec.name,
+                            kind=spec.kind,
+                            passed=gs.score >= spec.threshold,
+                            score=gs.score,
+                            tier_used=AssertionTier.TIER1_5_LOCAL_GROUNDING,
+                            escalated=False,
+                            cache_hit=False,
+                            expected={"rubric": spec.expected, "threshold": spec.threshold},
+                            actual=gs.score,
+                            reason=gs.reason,
+                            credits_used=0.0,
+                            naive_credits=naive_g,
+                            latency_ms=elapsed_ms,
+                        ),
+                        entries,
+                    )
+                t15_escalation_note = (
+                    f"Tier-1.5 grounding {gs.score:.2f} in uncertain band "
+                    f"[{econ.grounding_low_threshold:.2f}, {econ.grounding_high_threshold:.2f}]"
+                )
         # Task-aware Tier 3 target: JudgeBench reasoning model for objective checks vs PoLL/heavy
         reasoning_model = self.config.providers.judge_reasoning_model
         tier3_model = reasoning_model if (spec.objective and reasoning_model) else heavy_model
@@ -662,7 +727,6 @@ class JudgeRouter:
         )
 
         # Symmetric Pairwise BPC (FairEval / MT-Bench) when baseline_text provided
-        target_text = spec.target_text if spec.target_text is not None else case_output
         use_bpc = bool(
             spec.baseline_text is not None
             and (spec.symmetric_pairwise if spec.symmetric_pairwise is not None else econ.symmetric_pairwise)
@@ -799,7 +863,8 @@ class JudgeRouter:
                     passed=t2_score >= spec.threshold,
                     score=t2_score,
                     tier_used=AssertionTier.TIER2_FAST_JUDGE,
-                    escalated=False,
+                    escalated=t15_escalation_note is not None,
+                    escalation_reason=t15_escalation_note,
                     cache_hit=t2_hit,
                     expected={"rubric": spec.expected, "threshold": spec.threshold},
                     actual=t2_score,

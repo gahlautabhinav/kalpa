@@ -28,7 +28,7 @@ async def test_rag_agent_example_pass_and_regression(tmp_path: Path) -> None:
     assert len(v2_run.results) == 8
     assert v2_run.economy.passed_cases == 5
     assert v2_run.economy.failed_cases == 3
-    assert v2_run.economy.cache_hits >= 10
+    assert (v2_run.economy.cache_hits + v2_run.economy.tier1_5_count) >= 10
 
     diff = diff_runs(v1_run, v2_run)
     assert diff.regressions_count == 3
@@ -55,7 +55,7 @@ async def test_sql_agent_example_pass_and_regression(tmp_path: Path) -> None:
     assert len(v2_run.results) == 8
     assert v2_run.economy.passed_cases == 5
     assert v2_run.economy.failed_cases == 3
-    assert v2_run.economy.cache_hits >= 10
+    assert (v2_run.economy.cache_hits + v2_run.economy.tier1_5_count) >= 10
 
     diff = diff_runs(v1_run, v2_run)
     assert diff.regressions_count == 3

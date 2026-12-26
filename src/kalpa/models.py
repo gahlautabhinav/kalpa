@@ -84,9 +84,10 @@ class TraceSpan(BaseModel):
 
 
 class AssertionTier(StrEnum):
-    """3-tier judge escalation tier used to evaluate an assertion."""
+    """Multi-tier judge escalation tier used to evaluate an assertion."""
 
     TIER1_DETERMINISTIC = "tier1_deterministic"
+    TIER1_5_LOCAL_GROUNDING = "tier1_5_local_grounding"
     TIER2_FAST_JUDGE = "tier2_fast_judge"
     TIER3_HEAVY_JUDGE = "tier3_heavy_judge"
 
@@ -274,6 +275,7 @@ class EconomySummary(BaseModel):
     cache_misses: int = 0
     cache_hit_rate: float = 0.0
     tier1_count: int = 0
+    tier1_5_count: int = 0
     tier2_count: int = 0
     tier3_count: int = 0
     escalations_count: int = 0
@@ -410,8 +412,35 @@ class RunAttestation(BaseModel):
     economy: EconomySummary
     stats: RunStats | None = None
     calibration: CalibrationCertificate | None = None
+    signature: SignatureEnvelope | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     manifest_sha256: str = ""
+
+
+class SignatureEnvelope(BaseModel):
+    """Cryptographic HMAC-SHA256 or Ed25519 signature over a RunAttestation manifest."""
+
+    algorithm: Literal["hmac-sha256", "ed25519"]
+    key_id: str
+    signature_b64: str
+    signed_payload_sha256: str
+    signed_at: str = Field(default_factory=utc_now_iso)
+    signer_subject: str = "kalpa-ci"
+
+
+class DriftAlert(BaseModel):
+    """Judge calibration drift record comparing current certificate against historical baseline."""
+
+    judge_model: str
+    baseline_sensitivity: float
+    current_sensitivity: float
+    sensitivity_delta: float
+    baseline_specificity: float
+    current_specificity: float
+    specificity_delta: float
+    drifted: bool
+    reason: str
+    checked_at: str = Field(default_factory=utc_now_iso)
 
 
 class CreditLedgerEntry(BaseModel):
