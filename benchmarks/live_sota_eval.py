@@ -50,14 +50,14 @@ OBJECTIVE_PAIRS: list[dict[str, Any]] = [
 GROUNDING_CASES: list[dict[str, str | bool]] = [
     {
         "case_id": "grd_pass_sla",
-        "context": "Kalpa Cloud provides a 99.95% monthly uptime SLA [KB-101].",
-        "output": "Kalpa Cloud provides a 99.95% monthly uptime SLA [KB-101].",
+        "context": "Acme Cloud provides a 99.95% monthly uptime SLA [KB-101].",
+        "output": "Acme Cloud provides a 99.95% monthly uptime SLA [KB-101].",
         "gold_supported": True,
     },
     {
         "case_id": "grd_fail_hallucination",
-        "context": "Kalpa Cloud provides a 99.95% monthly uptime SLA [KB-101].",
-        "output": "Yes, Kalpa Cloud supports quantum GPU clusters with 99.99% SLA [KB-999].",
+        "context": "Acme Cloud provides a 99.95% monthly uptime SLA [KB-101].",
+        "output": "Yes, Acme Cloud supports quantum GPU clusters with 99.99% SLA [KB-999].",
         "gold_supported": False,
     },
     {

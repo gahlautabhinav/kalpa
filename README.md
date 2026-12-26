@@ -37,37 +37,38 @@ It brings `pytest` ergonomics, `git diff`-style regression gating, **SHA-256 con
 
 ## Reproducible Offline Benchmark (`mock://` 12-Case Support Agent)
 
-All numbers below are directly reproducible in <3 seconds with zero API keys using [`examples/support_agent/test_support_agent.py`](examples/support_agent/test_support_agent.py) (`12` cases covering happy-path refunds, >30-day expired windows, final-sale digital licenses, VIP goodwill edge cases, and prompt-injection attacks):
+All numbers below are directly reproducible in <3 seconds with zero API keys using [`examples/support_agent/test_support_agent.py`](examples/support_agent/test_support_agent.py) (`12` synthetic cases covering happy-path refunds, >30-day expired windows, final-sale digital licenses, VIP goodwill edge cases, and prompt-injection attacks):
 
-| Run Profile | Pass Rate | Avg Score | 3-Tier Routing | SHA-256 Cache Hits | Credits (Actual vs. Naive Tier-3 Peak) | Cost Saved |
+| Run Profile | Pass Rate (Count, 95% Wilson CI) | Avg Score | 3-Tier Routing | SHA-256 Cache Hits (95% CI) | Modeled Credits (Actual / Naive Tier-3 Peak) | Modeled Cost Delta |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: |
-| `mock://support-agent-v1` (Peak `1.0x`, cold cache) | **100.0%** (`12/12`) | `0.975` | `T1: 60 · T2: 20 · T3: 4` (`4` escalated) | `0.0%` (`0/40`) | `3.7741` vs `30.6121` | **87.7%** |
-| `mock://support-agent-v2-regressed` (Off-Peak `0.5x`, warm cache) | **75.0%** (`9/12`) | `0.877` | `T1: 60 · T2: 20 · T3: 4` (`4` escalated) | `50.0%` (`20/40`, `5,856` tok) | `1.0731` vs `30.4207` | **96.5%** |
+| `mock://support-agent-v1` (Peak `1.0x`, cold cache) | `12/12` (**100.0%**, `[75.8%, 100.0%]`) | `0.975` | `T1: 60 · T2: 20 · T3: 4` (`4` escalated) | `0/40` (`0.0%`, `[0.0%, 8.8%]`) | `3.7741 / 30.6121` | **-87.7%** |
+| `mock://support-agent-v2-regressed` (Assumed `0.5x` off-peak, warm cache) | `9/12` (**75.0%**, `[46.8%, 91.1%]`) | `0.877` | `T1: 60 · T2: 20 · T3: 4` (`4` escalated) | `20/40` (`50.0%`, `[35.2%, 64.8%]`, `5,856` tok) | `1.0731 / 30.4207` | **-96.5%** |
 
-*Note: Numbers above reflect deterministic offline `mock://` simulations using DeepSeek-aligned credit weights in [`src/kalpa/economy/billing.py`](src/kalpa/economy/billing.py) (`1` credit = `$0.001` USD equivalent).*
+*Note: These `mock://` numbers test deterministic mechanics under modeled credit weights in [`src/kalpa/economy/billing.py`](src/kalpa/economy/billing.py) (`1` credit = `$0.001` USD equivalent; `0.5x` off-peak discount is a billing-model assumption). They do not measure accuracy on human-labeled benchmarks.*
 
-### Verified Real-Model Empirical Benchmarks (Kaggle Tesla T4 & OpenRouter Live)
+### Open-Weights & Live-API Pilot Runs (Kaggle `Tesla T4` & OpenRouter)
 
-Executed on real open-weights and live cloud models with [`cross-encoder/nli-deberta-v3-small`](src/kalpa/economy/grounding.py) (Tier 1.5 local neural NLI) and [`benchmarks/kaggle/run_kalpa_gpu.py`](benchmarks/kaggle/run_kalpa_gpu.py):
+To test real inference pipelines ahead of full public human-labeled benchmarks, we executed two small pilot suites using [`cross-encoder/nli-deberta-v3-small`](src/kalpa/economy/grounding.py) (Tier 1.5 local neural NLI) and [`benchmarks/kaggle/run_kalpa_gpu.py`](benchmarks/kaggle/run_kalpa_gpu.py):
 
-- **Kaggle `Tesla T4` GPU — 30-Case 4-Strategy Matrix** (`Qwen/Qwen2.5-1.5B-Instruct` agent/fast judge -> `Qwen/Qwen2.5-3B-Instruct` heavy judge, `60%` CI repeat ratio):
+- **Kaggle `Tesla T4` GPU — Cold-Cache Primary Result (`38.3%` modeled cost reduction):** Across `30` synthetic cases constructed from **`5` prompt templates with `60%` deliberate repeats** (`Qwen/Qwen2.5-1.5B-Instruct` agent/Tier-2 judge → `Qwen/Qwen2.5-3B-Instruct` Tier-3 judge):
+  - **Cold cache, Peak `1.0x` (`Strategy B` vs. `Strategy A` Naive Tier-3 Peak):** Modeled credits dropped from `3.6991` to `2.2837` (**`38.3%` cost reduction**, `0/78` cache hits, `0.0%` `[0.0%, 4.7%]`; `289.2s` vs. `363.8s`).
+  - **Verdict agreement (no human labels):** Without human ground-truth labels on those `30` synthetic cases, `Strategy B` passed `14/30` (`46.7%`, 95% Wilson CI `[30.2%, 63.9%]`) and `Strategy A` passed `22/30` (`73.3%`, `[55.6%, 85.8%]`), yielding **`22/30` (`73.3%`, 95% CI `[55.6%, 85.8%]`) agreement** between tiered and naive verdicts.
+  - **Separate caching & off-peak sensitivity (`Strategy C` & `Strategy D`):** Exploiting the deliberate `60%` template repeats via SHA-256 caching (`47/78` hits = `60.3%`, 95% CI `[49.2%, 70.4%]`) reduced modeled Peak credits to `0.9026 / 3.6991` (`75.6%` reduction; `115.7s` vs. `363.8s`). Applying Kalpa's **`0.5x` off-peak billing assumption** (an accounting assumption in [`billing.py`](src/kalpa/economy/billing.py), **not** a rate charged by Kaggle's GPU) yields `0.4513 / 3.6991` (`87.8%` modeled reduction; `115.9s`).
 
-| Strategy | T1 / T1.5 / T2 / T3 | Cache Hit Rate | Credits | Cost Saved | Wall Time | Speedup |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `A. Naive` (Uncached Tier-3 3B Peak) | `0 / 0 / 0 / 60` | `0.0%` | `3.6991` | `0.0%` | `363.8s` | `1.0x` |
-| `B. Kalpa Tiered` (Cold Cache, Peak) | `60 / 0 / 12 / 18` | `0.0%` | `2.2837` | **38.3%** | `289.2s` | `1.3x` |
-| `C. Kalpa Tiered + SHA-256 Cache` (Peak) | `60 / 0 / 12 / 18` | `60.3%` | `0.9026` | **75.6%** | `115.7s` | **3.1x** |
-| `D. Kalpa Full Playbook` (Cache + Off-Peak `0.5x`) | `60 / 0 / 12 / 18` | `60.3%` | `0.4513` | **87.8%** | `115.9s` | **3.1x** |
+| Strategy (30 synthetic cases from 5 templates, 60% repeats) | Pass Count (95% CI) | Agreement vs. Naive (95% CI) | T1 / T1.5 / T2 / T3 | Cache Hits (95% CI) | Modeled Credits | Wall Time |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: |
+| `A. Naive` (Uncached Tier-3 3B Peak) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `30/30` (`100.0%`, `[88.6%, 100.0%]`) | `0 / 0 / 0 / 60` | `0/90` (`0.0%`, `[0.0%, 4.1%]`) | `3.6991` | `363.8s` |
+| `B. Kalpa Tiered` (**Cold Cache, Peak `1.0x`**) | `14/30` (`46.7%`, `[30.2%, 63.9%]`) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `60 / 0 / 12 / 18` | `0/78` (`0.0%`, `[0.0%, 4.7%]`) | **`2.2837`** (**`-38.3%`**) | `289.2s` |
+| `C. Kalpa Tiered + Cache` (Peak `1.0x`, repeats) | `14/30` (`46.7%`, `[30.2%, 63.9%]`) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `60 / 0 / 12 / 18` | `47/78` (`60.3%`, `[49.2%, 70.4%]`) | `0.9026` (`-75.6%`) | `115.7s` |
+| `D. Kalpa + Cache + Assumed 0.5x Off-Peak` | `14/30` (`46.7%`, `[30.2%, 63.9%]`) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `60 / 0 / 12 / 18` | `47/78` (`60.3%`, `[49.2%, 70.4%]`) | `0.4513` (`-87.8%` assumed) | `115.9s` |
 
-*Note on `73.3%` A-vs-B verdict agreement: Tier-1 deterministic gates strictly enforced required policy/ticket tokens (`14/30` passed), flagging 8 formatting/policy violations that Naive `Qwen2.5-3B` LLM-only judging silently passed (`22/30`).*
-
-- **Kaggle `Tesla T4` 12-Case RAG Groundedness (`nli-deberta-v3-small` + Selective Escalation):** **`9/12` (`75%`)** resolved locally at **$0.00**, **`91.7%` (`11/12`)** gold label accuracy, **`96.2%` credit savings** (`0.02435` vs `0.645` naive credits), plus verified `Ed25519` Merkle attestation and `4`-probe causal span bisection.
-- **OpenRouter Live API Benchmark (`benchmarks/live_sota_eval.py --mode live`):** Using `nvidia/nemotron-3.5-lightning:free` + `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` + local `nli-deberta-v3-small` (`51.5s`): **`2/2` (`100%`)** AST checks at `0.0` credits, **`3/3` (`100%`)** grounding accuracy with **`58.1%` cost savings** (`2/3` resolved locally at Tier 1.5, multi-hop synthesis selectively escalated), and **`6/6` (`pass^k = 1.0`)** live rollouts.
+- **Kaggle `Tesla T4` 12-Case Grounding Pilot (`nli-deberta-v3-small` + Selective Escalation):** Resolved `9/12` (`75.0%`, 95% CI `[46.8%, 91.1%]`) cases locally at `$0.00`, achieving `11/12` (**`91.7%`**, 95% CI `[64.6%, 98.5%]`) agreement with gold labels at `0.02435 / 0.645` modeled credits (`96.2%` credit reduction; tiny `n=12` sample), plus verified `Ed25519` Merkle attestation and `4`-probe causal span bisection.
+- **OpenRouter Live API Pilot (`benchmarks/live_sota_eval.py --mode live`):** Using `nvidia/nemotron-3.5-lightning:free`, `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`, and local `nli-deberta-v3-small` (`51.5s`): `2/2` (`100.0%`, 95% CI `[34.2%, 100.0%]`) AST checks at `0.0` credits; `3/3` (`100.0%`, `[43.9%, 100.0%]`) grounding agreement with `2/3` (`66.7%`, `[20.8%, 93.9%]`) handled locally at Tier 1.5 (`1.0464 / 2.4984` credits, `58.1%` modeled credit reduction under assumed `0.5x` off-peak); and `6/6` (`100.0%`, `[61.0%, 100.0%]`) live consistency rollouts. Larger public human-labeled benchmarks (`JudgeBench` and `RAGTruth`) are planned next (protocol pre-registered locally in `research/decisions/0006-public-benchmark-protocol.md`).
 
 ```mermaid
 xychart-beta
-    title "Evaluation Cost per 12-Case Run (Credits)"
-    x-axis ["Naive Uncached Tier-3 Peak", "Kalpa Tiered (Peak 1.0x)", "Kalpa Tiered + Cache + Off-Peak (0.5x)"]
+    title "12-Case Mock Simulation Modeled Cost (Credits)"
+    x-axis ["Naive Uncached Tier-3 Peak", "Kalpa Tiered (Peak 1.0x)", "Kalpa + Cache + Assumed 0.5x"]
     y-axis "Credits" 0 --> 35
     bar [30.61, 3.77, 1.07]
 ```
@@ -391,7 +392,7 @@ require_statistical_significance = false
 - `kalpa calibrate --dataset <gold.jsonl> [--alpha 0.15] [--delta 0.05] [--judge-model] [--save/--no-save]` — Compute & save a Trust-or-Escalate conformal calibration + Rogan-Gladen confusion certificate into `.kalpa/calibration.json`
 - `kalpa credits [--run-id] [--limit]` — DeepSeek unit-economics & credit savings ledger
 - `kalpa attest [RUN_ID] [--out] [--verify] [--sign] [--alg hmac-sha256|ed25519] [--key-file] [--verify-sig]` — Generate, sign, or cryptographically verify SHA-256 Merkle run attestations (embedding statistical & calibration certificates)
-- `kalpa compliance [keygen | drift | export]` — Generate org signing keys, detect calibration drift in `.kalpa/vault/`, and export zero-truncation EU AI Act / SOC2 compliance HTML audit dossiers
+- `kalpa compliance [keygen | drift | export]` — Generate org signing keys, detect calibration drift in `.kalpa/vault/`, and export zero-truncation HTML audit dossiers (evidence packages to support internal review or third-party audits; Kalpa does not establish or certify EU AI Act or SOC2 compliance)
 - `kalpa report [RUN_ID] [--diff-baseline] [--out]` — Generate single-file interactive HTML telemetry dashboard
 - `kalpa tui [RUN_ID]` — Launch interactive keyboard-driven TUI:
   - `1`–`5`: Filter `All` / `Passed` / `Failed` / `Escalated` / `Cached`

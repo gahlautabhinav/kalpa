@@ -257,7 +257,7 @@ def export_compliance_report(
     sig_verified: bool | None = None,
     sig_message: str = "Not verified",
 ) -> str:
-    """Generate a zero-truncation EU AI Act / SOC2 cryptographic evidence HTML audit dossier."""
+    """Generate a zero-truncation cryptographic evidence HTML audit dossier (supports internal/external audits; does not establish or certify EU AI Act or SOC2 compliance)."""
     merkle_ok, merkle_errs = verify_attestation(attestation, run=run)
     econ = run.economy
     stats = run.stats or attestation.stats

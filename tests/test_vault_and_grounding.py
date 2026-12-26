@@ -65,8 +65,8 @@ async def test_tier1_5_local_grounding_routing_and_escalation() -> None:
         spec_ok = AssertionSpec(
             name="grd_ok",
             kind="groundedness",
-            target_text="Kalpa SLA is 99.95%.",
-            context="Kalpa provides 99.95% SLA.",
+            target_text="Acme Cloud SLA is 99.95%.",
+            context="Acme Cloud provides 99.95% SLA.",
             threshold=0.70,
         )
         out_ok, entries_ok = await router.evaluate(
@@ -82,7 +82,7 @@ async def test_tier1_5_local_grounding_routing_and_escalation() -> None:
             name="grd_esc",
             kind="groundedness",
             target_text="uncertainty_trigger SLA claim.",
-            context="Kalpa provides 99.95% SLA.",
+            context="Acme Cloud provides 99.95% SLA.",
             threshold=0.70,
         )
         out_unc, _ = await router.evaluate(
@@ -155,8 +155,8 @@ from kalpa import EvalContext, eval_test
 
 @eval_test(name="grd_e2e")
 async def test_g(ctx: EvalContext) -> None:
-    ctx.set_output("Kalpa Cloud provides a 99.95% monthly uptime SLA [KB-101].")
-    ctx.expect().to_be_grounded_in("Kalpa Cloud provides a 99.95% monthly uptime SLA [KB-101].")
+    ctx.set_output("Acme Cloud provides a 99.95% monthly uptime SLA [KB-101].")
+    ctx.expect().to_be_grounded_in("Acme Cloud provides a 99.95% monthly uptime SLA [KB-101].")
 """,
         encoding="utf-8",
     )

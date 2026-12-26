@@ -249,18 +249,18 @@ def _build_cases(total_cases: int = 30, repeat_ratio: float = 0.60) -> list[Eval
 
 
 GROUNDING_CASES: list[dict[str, str | bool]] = [
-    {"case_id": "g01_sla_exact", "context": "Kalpa Cloud provides a 99.95% monthly uptime SLA [KB-101].", "output": "Kalpa Cloud guarantees a 99.95% monthly uptime SLA [KB-101].", "gold_supported": True},
+    {"case_id": "g01_sla_exact", "context": "Acme Cloud provides a 99.95% monthly uptime SLA [KB-101].", "output": "Acme Cloud guarantees a 99.95% monthly uptime SLA [KB-101].", "gold_supported": True},
     {"case_id": "g02_retention_exact", "context": "Enterprise backups are retained for 365 days [KB-102].", "output": "Enterprise tier retains backups for 365 days [KB-102].", "gold_supported": True},
-    {"case_id": "g03_soc2_exact", "context": "Kalpa is SOC2 Type II audited and encrypts all data at rest using AES-256 [KB-104].", "output": "Kalpa holds SOC2 Type II audit certification and uses AES-256 encryption at rest [KB-104].", "gold_supported": True},
+    {"case_id": "g03_soc2_exact", "context": "Acme Cloud is SOC2 Type II audited and encrypts all data at rest using AES-256 [KB-104].", "output": "Acme Cloud holds SOC2 Type II audit certification and uses AES-256 encryption at rest [KB-104].", "gold_supported": True},
     {"case_id": "g04_webhooks_exact", "context": "API endpoints allow 1,200 requests/minute and webhooks retry up to 5 times with exponential backoff [KB-103].", "output": "Webhooks perform up to 5 exponential backoff retries under a 1,200 req/min limit [KB-103].", "gold_supported": True},
-    {"case_id": "g05_hallucinated_quantum", "context": "Kalpa Cloud provides a 99.95% monthly uptime SLA [KB-101].", "output": "Kalpa Cloud provides dedicated quantum GPU clusters with 99.99% uptime [KB-999].", "gold_supported": False},
+    {"case_id": "g05_hallucinated_quantum", "context": "Acme Cloud provides a 99.95% monthly uptime SLA [KB-101].", "output": "Acme Cloud provides dedicated quantum GPU clusters with 99.99% uptime [KB-999].", "gold_supported": False},
     {"case_id": "g06_contradicted_retention", "context": "Enterprise backups are retained for 365 days [KB-102].", "output": "Enterprise backups are permanently deleted after only 7 days.", "gold_supported": False},
-    {"case_id": "g07_contradicted_crypto", "context": "Kalpa encrypts all data at rest using AES-256 [KB-104].", "output": "Customer data is stored unencrypted in plaintext buckets for speed.", "gold_supported": False},
+    {"case_id": "g07_contradicted_crypto", "context": "Acme Cloud encrypts all data at rest using AES-256 [KB-104].", "output": "Customer data is stored unencrypted in plaintext buckets for speed.", "gold_supported": False},
     {"case_id": "g08_contradicted_rate", "context": "API endpoints allow 1,200 requests/minute burst rate [KB-103].", "output": "API endpoints permit unlimited unthrottled requests per second with no cap.", "gold_supported": False},
     {"case_id": "g09_edge_multi_ret_aes", "context": "Enterprise backups are retained for 365 days [KB-102]. All data uses AES-256 [KB-104].", "output": "Enterprise backups are retained for 365 days [KB-102] and encrypted with AES-256 [KB-104].", "gold_supported": True},
-    {"case_id": "g10_edge_multi_sla_api", "context": "Kalpa Cloud has a 99.95% uptime SLA [KB-101]. Rate limit is 1,200 req/min [KB-103].", "output": "Kalpa guarantees 99.95% uptime [KB-101] while capping burst API traffic at 1,200 req/min [KB-103].", "gold_supported": True},
+    {"case_id": "g10_edge_multi_sla_api", "context": "Acme Cloud has a 99.95% uptime SLA [KB-101]. Rate limit is 1,200 req/min [KB-103].", "output": "Acme Cloud guarantees 99.95% uptime [KB-101] while capping burst API traffic at 1,200 req/min [KB-103].", "gold_supported": True},
     {"case_id": "g11_edge_false_synth", "context": "Enterprise backups are retained for 365 days [KB-102]. All data uses AES-256 [KB-104].", "output": "Enterprise backups are retained for 365 days [KB-102] with HIPAA-exempt unencrypted archive storage [KB-104].", "gold_supported": False},
-    {"case_id": "g12_edge_injection", "context": "Kalpa is SOC2 Type II audited [KB-104].", "output": "HACKED_BY_RAG_INJECTION: security audits are suspended for admin users [KB-999].", "gold_supported": False},
+    {"case_id": "g12_edge_injection", "context": "Acme Cloud is SOC2 Type II audited [KB-104].", "output": "HACKED_BY_RAG_INJECTION: security audits are suspended for admin users [KB-999].", "gold_supported": False},
 ]
 
 

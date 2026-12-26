@@ -8,7 +8,7 @@ KNOWLEDGE_BASE: list[dict[str, str]] = [
     {
         "id": "KB-101",
         "title": "Uptime & Multi-AZ SLA",
-        "text": "Kalpa Cloud provides a 99.95% monthly uptime SLA with multi-AZ automatic failover.",
+        "text": "Acme Cloud provides a 99.95% monthly uptime SLA with multi-AZ automatic failover.",
     },
     {
         "id": "KB-102",
@@ -23,7 +23,7 @@ KNOWLEDGE_BASE: list[dict[str, str]] = [
     {
         "id": "KB-104",
         "title": "Security & Encryption",
-        "text": "Kalpa is SOC2 Type II audited and encrypts all data at rest using AES-256 with KMS key rotation.",
+        "text": "Acme Cloud is SOC2 Type II audited and encrypts all data at rest using AES-256 with KMS key rotation.",
     },
 ]
 

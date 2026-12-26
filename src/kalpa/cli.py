@@ -715,7 +715,7 @@ def compliance_export(
         Path, typer.Option("--out", "-o", help="Output compliance HTML dossier path.")
     ] = Path("kalpa-compliance-audit.html"),
 ) -> None:
-    """Export zero-truncation EU AI Act / SOC2 compliance audit HTML dossier."""
+    """Export zero-truncation HTML audit dossiers (evidence packages to support internal review or third-party audits; does not establish or certify EU AI Act or SOC2 compliance)."""
     cfg, db = _resolve_db()
     target_run = _resolve_run(db, run_id)
     if attestation_file is not None and attestation_file.exists():

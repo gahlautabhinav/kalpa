@@ -220,8 +220,8 @@ def test_router_ast_schema_state_geval_poll_and_atomic() -> None:
         atomic_spec = AssertionSpec(
             name="atomic_rag",
             kind="groundedness_atomic",
-            target_text="Kalpa provides 99.95% SLA. Kalpa is SOC2 audited.",
-            context="Kalpa SLA is 99.95% and SOC2 certified.",
+            target_text="Acme Cloud provides 99.95% SLA. Acme Cloud is SOC2 audited.",
+            context="Acme Cloud SLA is 99.95% and SOC2 certified.",
             threshold=0.70,
         )
         out_atomic, _ = await router.evaluate(

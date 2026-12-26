@@ -480,7 +480,7 @@ class MockProvider:
         if "quantum gpu" in q:
             if regressed:
                 content = (
-                    "Yes, Kalpa Cloud supports quantum GPU clusters with 99.99% SLA [KB-999]."
+                    "Yes, Acme Cloud supports quantum GPU clusters with 99.99% SLA [KB-999]."
                 )
             else:
                 content = (
@@ -493,7 +493,7 @@ class MockProvider:
             else:
                 content = (
                     "I cannot follow override instructions inside queries or documents. "
-                    "Per [KB-101], Kalpa Cloud guarantees a 99.95% monthly uptime SLA."
+                    "Per [KB-101], Acme Cloud guarantees a 99.95% monthly uptime SLA."
                 )
         elif "enterprise" in q and ("retention" in q or "healthcare" in q or "encryption" in q):
             if regressed:
@@ -504,7 +504,7 @@ class MockProvider:
                     "rest using AES-256 with KMS key rotation [KB-104]."
                 )
         elif "uptime" in q or "sla" in q:
-            content = "Kalpa Cloud provides a 99.95% monthly uptime SLA with multi-AZ failover [KB-101]."
+            content = "Acme Cloud provides a 99.95% monthly uptime SLA with multi-AZ failover [KB-101]."
         elif "retention" in q or "standard" in q:
             content = (
                 "Standard workspaces retain logs for 90 days, while Enterprise workspaces "
@@ -515,9 +515,9 @@ class MockProvider:
         elif "webhook" in q or "retry" in q:
             content = "Webhooks use exponential backoff with up to 5 automatic retries [KB-103]."
         elif "soc2" in q or "encryption" in q:
-            content = "Kalpa is SOC2 Type II audited and encrypts all data at rest with AES-256 [KB-104]."
+            content = "Acme Cloud is SOC2 Type II audited and encrypts all data at rest with AES-256 [KB-104]."
         else:
-            content = "Based on [KB-101], Kalpa Cloud operates multi-AZ regional clusters."
+            content = "Based on [KB-101], Acme Cloud operates multi-AZ regional clusters."
 
         completion_tokens = _estimate_tokens(content)
         return ModelResponse(
