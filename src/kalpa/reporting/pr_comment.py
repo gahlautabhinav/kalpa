@@ -26,6 +26,13 @@ def generate_pr_markdown(diff: RunDiff, candidate_run: EvalRun | None = None) ->
         ),
         f"| Regressions | - | **{diff.regressions_count}** | - |",
         f"| Improvements | - | **{diff.improvements_count}** | - |",
+        *(
+            [
+                f"| Candidate Case Totals | - | `{candidate_run.economy.passed_cases}` pass / `{candidate_run.economy.failed_cases}` fail / `{candidate_run.economy.uncertain_cases}` uncertain / `{candidate_run.economy.error_cases}` error (`{candidate_run.economy.total_cases}` total) | - |"
+            ]
+            if candidate_run is not None
+            else []
+        ),
         "",
     ]
 

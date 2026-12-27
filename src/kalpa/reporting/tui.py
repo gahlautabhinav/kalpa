@@ -150,6 +150,7 @@ class KalpaTuiApp(App[None]):
         Binding("3", "set_filter('failed')", "Failed"),
         Binding("4", "set_filter('escalated')", "Escalated"),
         Binding("5", "set_filter('cached')", "Cached"),
+        Binding("6", "set_filter('uncertain')", "Uncertain"),
         Binding("/", "focus_search", "Search"),
         Binding("escape", "unfocus_search", "Cases", show=False),
         Binding("i", "switch_tab('tab-inspector')", "Inspector"),
@@ -192,6 +193,7 @@ class KalpaTuiApp(App[None]):
                             yield Button("Fail [3]", id="btn-failed")
                             yield Button("Esc [4]", id="btn-escalated")
                             yield Button("Cache [5]", id="btn-cached")
+                            yield Button("Uncert [6]", id="btn-uncertain")
                             yield Input(placeholder="Filter case ID / output (/)", id="case-search")
                         yield Static("Evaluation Cases (Zero Truncation)", id="cases-title")
                         yield DataTable(id="cases-table", cursor_type="row")
@@ -283,7 +285,8 @@ class KalpaTuiApp(App[None]):
         sched = "OFF-PEAK 0.5x" if econ.is_offpeak else "PEAK 1.0x"
         kpi = (
             f"[bold cyan]{run.run_id}[/bold cyan] | [bold]{escape(run.model)}[/bold] | {sched}\n"
-            f"Pass: [bold]{run.pass_rate:.1%}[/bold] ({econ.passed_cases}/{econ.total_cases}) | "
+            f"Pass: [bold]{run.pass_rate:.1%}[/bold] ({econ.passed_cases}/{econ.total_cases}; "
+            f"fail:{econ.failed_cases} unc:{econ.uncertain_cases} err:{econ.error_cases}) | "
             f"Avg: {run.avg_score:.3f} | Cache: {econ.cache_hits} ({econ.cache_hit_rate:.0f}%) | "
             f"Tiers T1:{econ.tier1_count}/T2:{econ.tier2_count}/T3:{econ.tier3_count} (esc:{econ.escalations_count}) | "
             f"Saved: [bold green]{econ.savings_pct:.1f}%[/bold green] | Merkle: {run.merkle_root[:12]}..."
@@ -327,7 +330,9 @@ class KalpaTuiApp(App[None]):
     def _matches_filter(self, res: CaseResult, query: str) -> bool:
         if self._filter_mode == "passed" and res.status != CaseStatus.PASSED:
             return False
-        if self._filter_mode == "failed" and res.status == CaseStatus.PASSED:
+        if self._filter_mode == "failed" and res.status not in (CaseStatus.FAILED, CaseStatus.ERROR):
+            return False
+        if self._filter_mode == "uncertain" and res.status != CaseStatus.UNCERTAIN:
             return False
         if self._filter_mode == "escalated" and not any(a.escalated for a in res.assertions):
             return False
@@ -378,7 +383,11 @@ class KalpaTuiApp(App[None]):
             "[bold]Assertions:[/bold]",
         ]
         for a in case.assertions:
-            badge = "[green]PASS[/green]" if a.passed else "[red]FAIL[/red]"
+            badge = (
+                "[green]PASS[/green]"
+                if a.passed
+                else ("[yellow]UNCERTAIN[/yellow]" if a.status == "uncertain" else "[red]FAIL[/red]")
+            )
             esc = f" (escalated: {escape(a.escalation_reason or '')})" if a.escalated else ""
             cache_txt = " [CACHED]" if a.cache_hit else ""
             lines.append(
@@ -473,6 +482,7 @@ class KalpaTuiApp(App[None]):
             "failed": "#btn-failed",
             "escalated": "#btn-escalated",
             "cached": "#btn-cached",
+            "uncertain": "#btn-uncertain",
         }
         for key, selector in btn_map.items():
             btn = self.query_one(selector, Button)
@@ -508,6 +518,10 @@ class KalpaTuiApp(App[None]):
     @on(Button.Pressed, "#btn-cached")
     def _on_btn_cached(self) -> None:
         self.action_set_filter("cached")
+
+    @on(Button.Pressed, "#btn-uncertain")
+    def _on_btn_uncertain(self) -> None:
+        self.action_set_filter("uncertain")
 
     @on(Input.Changed, "#case-search")
     def _on_search_changed(self, event: Input.Changed) -> None:

@@ -776,6 +776,83 @@ class JudgeRouter:
         reason = f"PoLL jury ({votes_pass}/{len(scores)} pass, avg={mean_score:.3f}): {calls[0][2]}"
         return mean_score, agreement, reason, all_cached, total_credits, naive_credits, entries, panel_votes
 
+    async def _invoke_bpc_poll_jury(
+        self,
+        *,
+        panel_models: list[str],
+        spec: AssertionSpec,
+        case_output: str,
+        run_id: str,
+        target_text: str,
+        baseline_text: str,
+    ) -> tuple[float, bool, str, bool, float, float, list[CreditLedgerEntry], list[dict[str, Any]]]:
+        """Run symmetric pairwise (AB & BA) BPC concurrently across a heterogeneous PoLL jury."""
+        juror_results = await asyncio.gather(
+            *(
+                self._run_bpc_pair(
+                    judge_model=jm,
+                    spec=spec,
+                    case_output=case_output,
+                    run_id=run_id,
+                    target_text=target_text,
+                    baseline_text=baseline_text,
+                    variant_prefix=f"bpc_poll_{idx}",
+                )
+                for idx, jm in enumerate(panel_models)
+            )
+        )
+        ab_scores: list[float] = []
+        ba_scores: list[float] = []
+        mean_scores: list[float] = []
+        juror_flips: list[bool] = []
+        entries: list[CreditLedgerEntry] = []
+        panel_votes: list[dict[str, Any]] = []
+        all_cached = True
+        total_credits = 0.0
+        naive_credits = 0.0
+        for jm, (pr1, pr2, p_avg, p_flip) in zip(panel_models, juror_results, strict=True):
+            ab_scores.append(pr1[0])
+            ba_scores.append(pr2[0])
+            mean_scores.append(p_avg)
+            juror_flips.append(p_flip)
+            entries.extend([pr1[6], pr2[6]])
+            all_cached = all_cached and pr1[3] and pr2[3]
+            total_credits += pr1[4] + pr2[4]
+            naive_credits = max(naive_credits, pr1[5], pr2[5])
+            panel_votes.append(
+                {
+                    "model": jm,
+                    "ab_score": pr1[0],
+                    "ba_score": pr2[0],
+                    "pos_flip": p_flip,
+                    "score": p_avg,
+                    "confidence": round(0.5 * (pr1[1] + pr2[1]), 4),
+                    "passed": (p_avg >= spec.threshold) and not p_flip,
+                    "reason": pr1[2],
+                    "logprob_score": pr1[7],
+                }
+            )
+        avg_ab = round(sum(ab_scores) / len(ab_scores), 4)
+        avg_ba = round(sum(ba_scores) / len(ba_scores), 4)
+        mean_score = round(sum(mean_scores) / len(mean_scores), 4)
+        agg_flip = (abs(avg_ab - avg_ba) >= 0.25) or ((avg_ab >= spec.threshold) != (avg_ba >= spec.threshold))
+        majority_flip = sum(1 for f in juror_flips if f) > (len(panel_models) / 2.0)
+        poll_flip = agg_flip or majority_flip
+        reason = (
+            f"PoLL pairwise (AB={avg_ab:.2f}, BA={avg_ba:.2f}, avg={mean_score:.3f}, "
+            f"flips={sum(1 for f in juror_flips if f)}/{len(panel_models)}): {juror_results[0][0][2]}"
+        )
+        return (
+            mean_score,
+            poll_flip,
+            reason,
+            all_cached,
+            round(total_credits, 6),
+            round(naive_credits, 6),
+            entries,
+            panel_votes,
+        )
+
     async def _evaluate_semantic(
         self,
         spec: AssertionSpec,
@@ -875,15 +952,23 @@ class JudgeRouter:
                 flip_note = f"Symmetric BPC position flip (AB={r1[0]:.2f}, BA={r2[0]:.2f})"
                 if has_tier3:
                     if use_poll:
-                        t3_score, _t3c, t3_reason, t3_hit, t3_credits, t3_naive, p_entries, p_votes = (
-                            await self._invoke_poll_jury(
-                                panel_models=poll_models, spec=spec, case_output=case_output, run_id=run_id
+                        t3_score, t3_flip, t3_detail, t3_hit, t3_credits, t3_naive, p_entries, p_votes = (
+                            await self._invoke_bpc_poll_jury(
+                                panel_models=poll_models,
+                                spec=spec,
+                                case_output=case_output,
+                                run_id=run_id,
+                                target_text=target_text,
+                                baseline_text=spec.baseline_text,
                             )
                         )
                         entries.extend(p_entries)
                         t3_lp = None
+                        t3_ab_ba = ", ".join(
+                            f"{v['ab_score']:.2f}/{v['ba_score']:.2f}" for v in p_votes
+                        )
                     else:
-                        tr1, tr2, t3_score, _t3_flip = await self._run_bpc_pair(
+                        tr1, tr2, t3_score, t3_flip = await self._run_bpc_pair(
                             judge_model=tier3_model,
                             spec=spec,
                             case_output=case_output,
@@ -896,12 +981,37 @@ class JudgeRouter:
                         t3_credits = round(tr1[4] + tr2[4], 6)
                         t3_naive = max(tr1[5], tr2[5])
                         t3_hit = tr1[3] and tr2[3]
-                        t3_reason = (
-                            f"Symmetric BPC Tier-3 (AB={tr1[0]:.2f}, BA={tr2[0]:.2f}): {tr1[2]}"
-                        )
+                        t3_ab_ba = f"AB={tr1[0]:.2f}, BA={tr2[0]:.2f}"
+                        t3_detail = f"Symmetric BPC Tier-3 ({t3_ab_ba}): {tr1[2]}"
                         t3_lp = tr1[7]
                         p_votes = []
+
                     elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                    if t3_flip:
+                        return (
+                            AssertionOutcome(
+                                assertion_id=spec.assertion_id,
+                                name=spec.name,
+                                kind=spec.kind,
+                                passed=False,
+                                status="uncertain",
+                                score=t3_score,
+                                tier_used=AssertionTier.TIER3_HEAVY_JUDGE,
+                                escalated=True,
+                                escalation_reason=f"{flip_note}; Tier-3 also flipped ({t3_ab_ba})",
+                                cache_hit=bpc_hit and t3_hit,
+                                expected={"rubric": spec.expected, "threshold": spec.threshold},
+                                actual=t3_score,
+                                reason=f"Uncertain ({flip_note}; Tier-3 also flipped [{t3_ab_ba}]): {t3_detail}",
+                                credits_used=round(bpc_credits + t3_credits, 6),
+                                naive_credits=max(bpc_naive, t3_naive),
+                                latency_ms=elapsed_ms,
+                                logprob_score=t3_lp,
+                                panel_votes=p_votes,
+                            ),
+                            entries,
+                        )
+
                     t3_pass = t3_score >= spec.threshold
                     return (
                         AssertionOutcome(
@@ -917,7 +1027,7 @@ class JudgeRouter:
                             cache_hit=bpc_hit and t3_hit,
                             expected={"rubric": spec.expected, "threshold": spec.threshold},
                             actual=t3_score,
-                            reason=t3_reason,
+                            reason=t3_detail,
                             credits_used=round(bpc_credits + t3_credits, 6),
                             naive_credits=max(bpc_naive, t3_naive),
                             latency_ms=elapsed_ms,

@@ -13,7 +13,12 @@ All notable changes to `kalpa-eval` are documented in this file.
   - `MockProvider` judge responses now emit full-reply token-by-token `logprobs` and `logprob_tokens` matching `content` rather than a single synthetic `1–5` token dict.
 - **Non-clashing pairwise labels & `pos_flip` handling (`src/kalpa/economy/router.py`, `models.py`, `runner.py`, `reporting/`):**
   - Replaced `CANDIDATE A` / `CANDIDATE B` in symmetric pairwise BPC prompts with `FIRST RESPONSE` / `SECOND RESPONSE` plus an explicit instruction not to answer `INPUT` directly.
-  - Order disagreements (`pos_flip`: score gap `>= 0.25` or opposing pass/fail verdicts) now escalate to Tier 3 (`judge_heavy_model`, `judge_reasoning_model`, or `PoLL` jury). When no Tier 3 model is configured, `JudgeRouter` returns explicit `"uncertain"` (`AssertionOutcome.status = "uncertain"`, `passed = False`, `CaseStatus.UNCERTAIN`) rather than a normal pass.
+  - Tier-2 order disagreements (`pos_flip`: score gap `>= 0.25` or opposing pass/fail verdicts) escalate to Tier 3 (`judge_heavy_model`, `judge_reasoning_model`, or symmetric `PoLL` jury comparing both `AB` and `BA` orders across jurors).
+  - When Tier 3 (or the symmetric PoLL jury) **also** flips across orders—or when no Tier-3 model is configured—`JudgeRouter` returns explicit `"uncertain"` (`AssertionOutcome.status = "uncertain"`, `passed = False`, `CaseStatus.UNCERTAIN`) with both order scores in `reason`, rather than a normal pass or fail. **Note:** `uncertain` results can now appear with the default settings whenever a Tier-2 and Tier-3 judge both flip across presentation orders on a pairwise comparison.
+- **Uncertain totals, filters & CI gates (`models.py`, `runner.py`, `reporting/`, `cli.py`):**
+  - Added `EconomySummary.uncertain_cases` (`passed + failed + uncertain + errors == total`), terminal/PR summaries, and `Uncertain` filters in the HTML dashboard and TUI (`[6]`). Confirmed `kalpa run --strict` and `kalpa diff --ci` treat `uncertain` as non-passing.
+- **Benchmark truncation check without `torch` (`benchmarks/public_benchmark.py`, `tests/test_public_benchmark_dev.py`):**
+  - Delayed `import torch` in `UniformQwenJudge._run_chat` until after the `max_prompt_tokens` guard so CI environments without `torch` installed execute and pass `test_run_chat_refuses_silent_prompt_truncation`.
 - **Judge cache key bumped to `v2` (`src/kalpa/economy/cache.py`, `router.py`):**
   - Incremented `ContentAddressableCache.make_judge_key` schema version from `"v": 1` to `"v": 2` and added `prompt_variant` disambiguation so stale `v1` cached verdicts (and reversed symmetric `AB`/`BA` calls) are never reused.
 

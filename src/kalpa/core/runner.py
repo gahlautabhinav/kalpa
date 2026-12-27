@@ -904,6 +904,7 @@ class EvalRunner:
         total = len(results)
         passed = sum(1 for r in results if r.status == CaseStatus.PASSED)
         failed = sum(1 for r in results if r.status == CaseStatus.FAILED)
+        uncertain = sum(1 for r in results if r.status == CaseStatus.UNCERTAIN)
         errors = sum(1 for r in results if r.status == CaseStatus.ERROR)
         trials_saved = sum(
             max(0, planned_trials_per_case - r.trials_total)
@@ -941,6 +942,7 @@ class EvalRunner:
             total_cases=total,
             passed_cases=passed,
             failed_cases=failed,
+            uncertain_cases=uncertain,
             error_cases=errors,
             cache_hits=cache.hits,
             cache_misses=cache.misses,

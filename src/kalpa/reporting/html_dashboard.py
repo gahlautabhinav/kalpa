@@ -425,7 +425,7 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
       <div class="kpi">
         <div class="kpi-label">Pass Rate</div>
         <div class="kpi-val {"ok-text" if run.pass_rate >= 0.8 else "bad-text"}">{run.pass_rate:.1%}</div>
-        <div class="kpi-sub">{econ.passed_cases} passed / {econ.failed_cases} failed / {econ.error_cases} errors{f" · Adj {run.stats.adjusted_pass_rate:.1%} [{run.stats.adjusted_ci95_low:.0%}-{run.stats.adjusted_ci95_high:.0%}]" if (run.stats and run.stats.adjusted_pass_rate is not None) else ""}</div>
+        <div class="kpi-sub">{econ.passed_cases} passed / {econ.failed_cases} failed / {econ.uncertain_cases} uncertain / {econ.error_cases} errors{f" · Adj {run.stats.adjusted_pass_rate:.1%} [{run.stats.adjusted_ci95_low:.0%}-{run.stats.adjusted_ci95_high:.0%}]" if (run.stats and run.stats.adjusted_pass_rate is not None) else ""}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Average Score</div>
@@ -470,6 +470,7 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
       <button class="filter-btn active" onclick="setFilter('all', this)">All ({len(run.results)})</button>
       <button class="filter-btn" onclick="setFilter('passed', this)">Passed ({econ.passed_cases})</button>
       <button class="filter-btn" onclick="setFilter('failed', this)">Failed ({econ.failed_cases + econ.error_cases})</button>
+      <button class="filter-btn" onclick="setFilter('uncertain', this)">Uncertain ({econ.uncertain_cases})</button>
       <button class="filter-btn" onclick="setFilter('escalated', this)">Escalated</button>
       <button class="filter-btn" onclick="setFilter('cache', this)">Cache Hit</button>
       <button class="filter-btn" onclick="setFilter('tier3', this)">Tier 3</button>
@@ -512,6 +513,7 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
         let matchFilter = true;
         if (currentFilter === 'passed') matchFilter = st === 'passed';
         else if (currentFilter === 'failed') matchFilter = st === 'failed' || st === 'error';
+        else if (currentFilter === 'uncertain') matchFilter = st === 'uncertain';
         else if (currentFilter === 'escalated') matchFilter = esc;
         else if (currentFilter === 'cache') matchFilter = cached;
         else if (currentFilter === 'tier3') matchFilter = tiers.includes('tier3_heavy_judge');

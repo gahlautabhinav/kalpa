@@ -302,3 +302,241 @@ async def test_bpc_flip(ctx: EvalContext) -> None:
         tier_used=AssertionTier.TIER1_DETERMINISTIC,
     )
     assert legacy_out.status == "failed"
+
+
+def test_tier3_bpc_flip_returns_uncertain_with_both_scores(monkeypatch: Any) -> None:
+    class _BothOrdersFlipProvider(BaseProvider):
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            model: str,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+            tools: list[dict[str, Any]] | None = None,
+            response_format: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> ModelResponse:
+            user_msg = str(messages[-1]["content"])
+            is_ab = "FIRST RESPONSE: RespOne" in user_msg
+            # Both Tier 2 and Tier 3 disagree strongly across AB vs BA
+            score = (0.92 if is_ab else 0.15) if model == "spy://judge-fast" else (0.88 if is_ab else 0.12)
+            txt = json.dumps({"evidence": "Order flip check", "score": score, "confidence": 0.9})
+            return ModelResponse(content=txt, model=model, provider="flip")
+
+    import kalpa.economy.router as router_mod
+
+    monkeypatch.setattr(router_mod, "resolve_provider", lambda _m, _c: _BothOrdersFlipProvider())
+    cfg = KalpaConfig()
+    cfg.providers.judge_fast_model = "spy://judge-fast"
+    cfg.providers.judge_heavy_model = "spy://judge-heavy"
+    router = JudgeRouter(
+        config=cfg, cache=ContentAddressableCache(enabled=False), billing=CreditCalculator(cfg.economy)
+    )
+    spec = AssertionSpec(
+        name="bpc_t3_flip",
+        kind="semantic_rubric",
+        target_text="RespOne",
+        baseline_text="RespTwo",
+        expected="Pick better response",
+        symmetric_pairwise=True,
+    )
+    out, _ = asyncio.run(
+        router.evaluate(spec, run_id="r_t3", case_output="", spans=[], case_duration_ms=1.0, case_credits=0.0)
+    )
+    assert out.escalated is True
+    assert out.tier_used == AssertionTier.TIER3_HEAVY_JUDGE
+    assert out.status == "uncertain"
+    assert out.passed is False
+    assert "0.88" in out.reason and "0.12" in out.reason
+
+
+def test_poll_jury_pairwise_sees_both_responses_and_handles_flips(monkeypatch: Any) -> None:
+    class _PollPairwiseProvider(BaseProvider):
+        def __init__(self, *, jury_flips: bool) -> None:
+            self.calls: list[tuple[str, str]] = []
+            self.jury_flips = jury_flips
+
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            model: str,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+            tools: list[dict[str, Any]] | None = None,
+            response_format: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> ModelResponse:
+            user_msg = str(messages[-1]["content"])
+            self.calls.append((model, user_msg))
+            is_ab = "FIRST RESPONSE: RespOne" in user_msg
+            if model == "spy://judge-fast":
+                score = 0.90 if is_ab else 0.10  # Tier 2 flips -> escalates to PoLL jury
+            elif self.jury_flips:
+                score = 0.86 if is_ab else 0.14  # PoLL jurors also flip
+            else:
+                score = 0.89  # PoLL jurors consistently prefer RespOne in both orders
+            txt = json.dumps({"evidence": "PoLL pairwise check", "score": score, "confidence": 0.92})
+            return ModelResponse(content=txt, model=model, provider="poll_spy")
+
+    import kalpa.economy.router as router_mod
+
+    spec = AssertionSpec(
+        name="bpc_poll",
+        kind="semantic_rubric",
+        target_text="RespOne",
+        baseline_text="RespTwo",
+        expected="Pick better response",
+        symmetric_pairwise=True,
+        use_poll=True,
+    )
+
+    # 1. Consistent PoLL jury sees BOTH responses and both orders and resolves to pass
+    spy_ok = _PollPairwiseProvider(jury_flips=False)
+    monkeypatch.setattr(router_mod, "resolve_provider", lambda _m, _c: spy_ok)
+    cfg = KalpaConfig()
+    cfg.providers.judge_fast_model = "spy://judge-fast"
+    cfg.providers.judge_poll_models = ["spy://poll-1", "spy://poll-2"]
+    cfg.economy.enable_poll_jury = True
+    router_ok = JudgeRouter(
+        config=cfg, cache=ContentAddressableCache(enabled=False), billing=CreditCalculator(cfg.economy)
+    )
+    out_ok, _ = asyncio.run(
+        router_ok.evaluate(spec, run_id="r_p1", case_output="", spans=[], case_duration_ms=1.0, case_credits=0.0)
+    )
+    poll_msgs = [msg for mdl, msg in spy_ok.calls if mdl.startswith("spy://poll-")]
+    assert len(poll_msgs) == 4  # 2 jurors x 2 orders
+    assert all("FIRST RESPONSE" in m and "SECOND RESPONSE" in m for m in poll_msgs)
+    assert out_ok.escalated is True
+    assert out_ok.status == "passed"
+    assert out_ok.passed is True
+
+    # 2. Flipping PoLL jury returns uncertain, never pass/fail
+    spy_flip = _PollPairwiseProvider(jury_flips=True)
+    monkeypatch.setattr(router_mod, "resolve_provider", lambda _m, _c: spy_flip)
+    router_flip = JudgeRouter(
+        config=cfg, cache=ContentAddressableCache(enabled=False), billing=CreditCalculator(cfg.economy)
+    )
+    out_unc, _ = asyncio.run(
+        router_flip.evaluate(spec, run_id="r_p2", case_output="", spans=[], case_duration_ms=1.0, case_credits=0.0)
+    )
+    assert out_unc.escalated is True
+    assert out_unc.status == "uncertain"
+    assert out_unc.passed is False
+    assert "0.86" in out_unc.reason and "0.14" in out_unc.reason
+
+
+def test_uncertain_counts_dashboard_filter_cli_strict_and_diff_ci(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from typer.testing import CliRunner
+
+    import kalpa.economy.router as router_mod
+    from kalpa.cli import app
+    from kalpa.reporting.html_dashboard import generate_html_dashboard
+    from kalpa.reporting.terminal import render_run_report
+
+    class _MixedCliProvider(BaseProvider):
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            model: str,
+            temperature: float = 0.0,
+            max_tokens: int = 1024,
+            tools: list[dict[str, Any]] | None = None,
+            response_format: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> ModelResponse:
+            user_msg = str(messages[-1]["content"])
+            # Candidate flipped across orders when running as candidate; baseline passes cleanly
+            if "CandidateOut" in user_msg and "FIRST RESPONSE: CandidateOut" in user_msg:
+                score = 0.95
+            elif "CandidateOut" in user_msg:
+                score = 0.10
+            else:
+                score = 0.92
+            txt = json.dumps({"evidence": "cli test", "score": score, "confidence": 0.92})
+            return ModelResponse(content=txt, model=model, provider="cli_mix")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(router_mod, "resolve_provider", lambda _m, _c: _MixedCliProvider())
+
+    base_suite = tmp_path / "test_base.py"
+    base_suite.write_text(
+        """
+from kalpa import EvalContext, eval_test
+
+@eval_test(name="base_case")
+async def test_ok(ctx: EvalContext) -> None:
+    ctx.output = "BaseOut"
+    ctx.expect("BaseOut").to_satisfy_rubric(
+        "Compare", baseline_text="OtherOut", symmetric_pairwise=True, threshold=0.50
+    )
+""",
+        encoding="utf-8",
+    )
+    cand_suite = tmp_path / "test_cand.py"
+    cand_suite.write_text(
+        """
+from kalpa import EvalContext, eval_test
+
+@eval_test(name="base_case")
+async def test_flip(ctx: EvalContext) -> None:
+    ctx.output = "CandidateOut"
+    ctx.expect("CandidateOut").to_satisfy_rubric(
+        "Compare", baseline_text="OtherOut", symmetric_pairwise=True, threshold=0.50
+    )
+""",
+        encoding="utf-8",
+    )
+
+    # Configure no Tier 3 model in kalpa.toml so pos_flip resolves to CaseStatus.UNCERTAIN
+    runner_cli = CliRunner()
+    assert runner_cli.invoke(app, ["init"]).exit_code == 0
+    cfg_path = tmp_path / "kalpa.toml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8").replace(
+            'judge_heavy_model = "mock://judge-heavy"',
+            'judge_heavy_model = ""',
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Baseline passes cleanly
+    res_base = runner_cli.invoke(
+        app, ["run", str(base_suite), "--save-baseline", "--baseline-name", "main", "--strict"]
+    )
+    assert res_base.exit_code == 0, res_base.output
+
+    # 2. Candidate produces UNCERTAIN -> `kalpa run --strict` MUST exit 1, counts add up, HTML filter works
+    cand_json = tmp_path / "cand.json"
+    cand_html = tmp_path / "cand.html"
+    res_cand = runner_cli.invoke(
+        app,
+        ["run", str(cand_suite), "--strict", "--json-out", str(cand_json), "--html", str(cand_html)],
+    )
+    assert res_cand.exit_code == 1
+    assert "uncertain=1" in res_cand.output
+    run_data = json.loads(cand_json.read_text(encoding="utf-8"))
+    econ = run_data["economy"]
+    assert econ["uncertain_cases"] == 1
+    assert (
+        econ["passed_cases"] + econ["failed_cases"] + econ["uncertain_cases"] + econ["error_cases"]
+        == econ["total_cases"]
+    )
+
+    # HTML dashboard & terminal report surface uncertain counts and filter button
+    html_txt = cand_html.read_text(encoding="utf-8")
+    assert "1 uncertain" in html_txt
+    assert "setFilter('uncertain', this)" in html_txt
+    assert "Uncertain (1)" in html_txt
+
+    # 3. `kalpa diff --ci` treats UNCERTAIN as non-passing and fails gate
+    res_diff = runner_cli.invoke(app, ["diff", "main", "--ci"])
+    assert res_diff.exit_code == 1
+    assert "GATE FAILED" in res_diff.output
+
+    # Keep direct references checked cleanly
+    assert callable(generate_html_dashboard) and callable(render_run_report)

@@ -233,10 +233,13 @@ def test_pairwise_verdict_only_parser_ignores_option_letters() -> None:
     assert parse_pairwise_verdict('The correct option is B.') == (None, 0.50)
 
 
-def test_run_chat_refuses_silent_prompt_truncation() -> None:
+def test_run_chat_refuses_silent_prompt_truncation(monkeypatch: Any) -> None:
     import types
 
     import pytest
+
+    # Simulate CI environment without torch installed so truncation guard MUST trigger before importing torch
+    monkeypatch.setitem(sys.modules, "torch", None)
 
     class _FakeTok:
         def apply_chat_template(self, msgs: list[dict[str, str]], tokenize: bool = False, add_generation_prompt: bool = True) -> str:
@@ -244,9 +247,7 @@ def test_run_chat_refuses_silent_prompt_truncation() -> None:
 
         def __call__(self, prompt: str, return_tensors: str = "pt", truncation: bool = False) -> dict[str, Any]:
             assert truncation is False
-            import torch
-
-            return {"input_ids": torch.zeros((1, 20000), dtype=torch.long)}
+            return {"input_ids": types.SimpleNamespace(shape=(1, 20000))}
 
     fake_judge: Any = UniformQwenJudge.__new__(UniformQwenJudge)
     fake_judge.model_id = "Qwen/Qwen2.5-3B-Instruct"

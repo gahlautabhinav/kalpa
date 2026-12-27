@@ -548,8 +548,6 @@ class UniformQwenJudge:
                 torch.cuda.reset_peak_memory_stats(i)
 
     def _run_chat(self, system: str, user: str, choice_tokens: tuple[str, str], max_new_tokens: int = 16) -> dict[str, Any]:
-        import torch
-
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
         prompt = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         tok_inputs = self.tok(prompt, return_tensors="pt", truncation=False)
@@ -561,6 +559,8 @@ class UniformQwenJudge:
                 f"Prompt length {in_tok} tokens exceeds max_prompt_tokens={max_prompt_tokens} "
                 f"for {self.model_id}; refusing silent truncation."
             )
+        import torch
+
         inputs = tok_inputs.to(self.input_device)
 
         t0 = time.perf_counter()

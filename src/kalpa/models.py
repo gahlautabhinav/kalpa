@@ -287,6 +287,7 @@ class EconomySummary(BaseModel):
     total_cases: int = 0
     passed_cases: int = 0
     failed_cases: int = 0
+    uncertain_cases: int = 0
     error_cases: int = 0
     cache_hits: int = 0
     cache_misses: int = 0

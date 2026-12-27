@@ -85,7 +85,7 @@ def render_run_report(run: EvalRun, *, console: Console | None = None) -> None:
     econ_table.add_row(
         "Pass Rate / Avg Score",
         f"{run.pass_rate:.1%} ({econ.passed_cases}/{econ.total_cases})",
-        f"avg_score={run.avg_score:.3f}, failed={econ.failed_cases}, errors={econ.error_cases}",
+        f"avg_score={run.avg_score:.3f}, failed={econ.failed_cases}, uncertain={econ.uncertain_cases}, errors={econ.error_cases}",
     )
     if run.stats is not None:
         se_val = run.stats.se_clustered if run.stats.se_clustered is not None else run.stats.se_clt
@@ -209,8 +209,12 @@ def render_run_report(run: EvalRun, *, console: Console | None = None) -> None:
                     style="yellow",
                 )
             for a in res.assertions:
-                badge = "[PASS]" if a.passed else "[FAIL]"
-                style = "green" if a.passed else "red"
+                if a.passed:
+                    badge, style = "[PASS]", "green"
+                elif a.status == "uncertain":
+                    badge, style = "[UNCERTAIN]", "yellow"
+                else:
+                    badge, style = "[FAIL]", "red"
                 esc = f" (escalated: {a.escalation_reason})" if a.escalated else ""
                 diag.append(
                     f"{badge} {a.name} [{a.tier_used.value}{esc}] score={a.score:.2f} -> {a.reason}\n",
