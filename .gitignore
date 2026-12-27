@@ -16,6 +16,7 @@ build/
 kalpa-attestation*.json
 kalpa-pr*.md
 HANDOFF.md
+AGENTS.md
 implementation_plan.md
 business_roadmap.md
 benchmarks/results/

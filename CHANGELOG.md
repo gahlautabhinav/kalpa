@@ -2,7 +2,7 @@
 
 All notable changes to `kalpa-eval` are documented in this file.
 
-## [0.3.1] — Prepared (Not Yet Released to PyPI)
+## [0.3.1] — 2026-12-27
 
 ### Fixed (Judge Logprobs, Pairwise Symmetry & Cache Integrity)
 - **Strict `[0.0, 1.0]` G-Eval score-token logprob extraction (`src/kalpa/economy/router.py`):**
