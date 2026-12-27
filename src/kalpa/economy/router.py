@@ -70,22 +70,89 @@ def _parse_judge_json(content: str) -> tuple[float, float, str]:
         return 0.30, 0.50, f"Unstructured judge fallback: {content[:160]}"
 
 
-def _compute_geval_logprob_score(logprobs: list[dict[str, float]]) -> tuple[float | None, float | None]:
-    """Compute continuous G-Eval expected score from integer rating token probabilities (arXiv:2303.16634 Eq. 1)."""
-    if not logprobs:
+def _compute_geval_logprob_score(
+    logprobs: list[dict[str, float]],
+    *,
+    tokens: list[str] | None = None,
+    content: str | None = None,
+) -> tuple[float | None, float | None]:
+    """Compute calibrated [0.0, 1.0] G-Eval expected score & confidence from JSON 'score' tokens only."""
+    if not logprobs or not tokens or len(tokens) != len(logprobs):
         return None, None
-    anchors_5 = {"1", "2", "3", "4", "5"}
-    for dist in logprobs:
-        probs_5 = {int(k): float(v) for k, v in dist.items() if k.strip() in anchors_5 and float(v) > 0}
-        mass = sum(probs_5.values())
-        if mass >= 0.25:
-            norm = {k: v / mass for k, v in probs_5.items()}
-            expected_5 = sum(k * p for k, p in norm.items())
-            normalized = max(0.0, min(1.0, (expected_5 - 1.0) / 4.0))
-            entropy = -sum(p * math.log(p) for p in norm.values() if p > 0)
-            max_ent = math.log(5.0)
-            conf = max(0.0, min(1.0, 1.0 - (entropy / max_ent)))
-            return round(normalized, 4), round(conf, 4)
+    full_text = "".join(tokens)
+    if content is not None and full_text != content:
+        return None, None
+
+    match = re.search(r'"score"\s*:\s*(-?\d+(?:\.\d+)?)', full_text)
+    if not match:
+        return None, None
+    val_start, val_end = match.span(1)
+    actual_str = match.group(1)
+    try:
+        actual_val = float(actual_str)
+    except ValueError:
+        return None, None
+    if not (0.0 <= actual_val <= 1.0):
+        return None, None
+
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for tok in tokens:
+        spans.append((pos, pos + len(tok)))
+        pos += len(tok)
+
+    score_idxs = [i for i, (s, e) in enumerate(spans) if e > val_start and s < val_end]
+    if not score_idxs:
+        return None, None
+
+    for idx in score_idxs:
+        s_tok, e_tok = spans[idx]
+        ov_start = max(val_start, s_tok)
+        ov_end = min(val_end, e_tok)
+        ov_str = full_text[ov_start:ov_end]
+        prefix = full_text[val_start:ov_start]
+        suffix = full_text[ov_end:val_end]
+
+        if ov_str == "." or (ov_str in {"0.", "1."} and suffix):
+            continue
+        if prefix.startswith("1."):
+            continue
+        if suffix.startswith(".") and suffix != ".0":
+            continue
+
+        lead_trim = ov_start - s_tok
+        trail_trim = e_tok - ov_end
+        unit_probs: dict[float, float] = {}
+        for raw_cand, raw_p in logprobs[idx].items():
+            p = float(raw_p)
+            if p <= 0.0:
+                continue
+            end_cut = len(raw_cand) - trail_trim if trail_trim > 0 else len(raw_cand)
+            cand = raw_cand[lead_trim:end_cut].strip() if end_cut > lead_trim else ""
+            if not cand or not re.fullmatch(r"\d+(?:\.\d+)?", cand):
+                continue
+            if "." in cand and ("." in prefix or "." in suffix):
+                continue
+            try:
+                val = float(prefix + cand + suffix)
+            except ValueError:
+                continue
+            if 0.0 <= val <= 1.0:
+                unit_probs[val] = unit_probs.get(val, 0.0) + p
+
+        mass = sum(unit_probs.values())
+        if mass < 0.25:
+            continue
+        if len(unit_probs) < 2 and mass < 0.90:
+            continue
+
+        norm = {v: p / mass for v, p in unit_probs.items()}
+        expected = max(0.0, min(1.0, sum(v * p for v, p in norm.items())))
+        entropy = -sum(p * math.log(p) for p in norm.values() if p > 0.0)
+        max_ent = math.log(max(5, len(norm)))
+        conf = max(0.0, min(1.0, 1.0 - (entropy / max_ent)))
+        return round(expected, 4), round(conf, 4)
+
     return None, None
 
 
@@ -398,6 +465,59 @@ class JudgeRouter:
             latency_ms=elapsed_ms,
         )
 
+    async def _run_bpc_pair(
+        self,
+        *,
+        judge_model: str,
+        spec: AssertionSpec,
+        case_output: str,
+        run_id: str,
+        target_text: str,
+        baseline_text: str,
+        variant_prefix: str,
+    ) -> tuple[
+        tuple[float, float, str, bool, float, float, CreditLedgerEntry, float | None],
+        tuple[float, float, str, bool, float, float, CreditLedgerEntry, float | None],
+        float,
+        bool,
+    ]:
+        """Evaluate target vs baseline in both orders using non-clashing FIRST/SECOND labels."""
+        prompt_ab = (
+            "Compare FIRST RESPONSE vs SECOND RESPONSE strictly under RUBRIC. "
+            "Do NOT answer or solve INPUT yourself; judge ONLY the two responses. Output JSON "
+            '{"evidence": "...", "score": <0.0-1.0 for FIRST RESPONSE>, "confidence": <0-1>}.\n'
+            f"RUBRIC: {spec.expected}\nINPUT: {spec.case_input}\n"
+            f"FIRST RESPONSE: {target_text}\nSECOND RESPONSE: {baseline_text}"
+        )
+        prompt_ba = (
+            "Compare FIRST RESPONSE vs SECOND RESPONSE strictly under RUBRIC. "
+            "Do NOT answer or solve INPUT yourself; judge ONLY the two responses. Output JSON "
+            '{"evidence": "...", "score": <0.0-1.0 for SECOND RESPONSE>, "confidence": <0-1>}.\n'
+            f"RUBRIC: {spec.expected}\nINPUT: {spec.case_input}\n"
+            f"FIRST RESPONSE: {baseline_text}\nSECOND RESPONSE: {target_text}"
+        )
+        r1, r2 = await asyncio.gather(
+            self._invoke_judge_model(
+                judge_model=judge_model,
+                spec=spec,
+                case_output=case_output,
+                run_id=run_id,
+                prompt_override=prompt_ab,
+                prompt_variant=f"{variant_prefix}_ab",
+            ),
+            self._invoke_judge_model(
+                judge_model=judge_model,
+                spec=spec,
+                case_output=case_output,
+                run_id=run_id,
+                prompt_override=prompt_ba,
+                prompt_variant=f"{variant_prefix}_ba",
+            ),
+        )
+        avg_score = round(0.5 * (r1[0] + r2[0]), 4)
+        pos_flip = (abs(r1[0] - r2[0]) >= 0.25) or ((r1[0] >= spec.threshold) != (r2[0] >= spec.threshold))
+        return r1, r2, avg_score, pos_flip
+
     async def _invoke_judge_model(
         self,
         *,
@@ -407,11 +527,12 @@ class JudgeRouter:
         run_id: str,
         persona_instruction: str = "",
         prompt_override: str | None = None,
+        prompt_variant: str = "",
     ) -> tuple[float, float, str, bool, float, float, CreditLedgerEntry, float | None]:
         target_text = spec.target_text if spec.target_text is not None else case_output
         rubric = str(spec.expected)
         eff_rubric = rubric if not persona_instruction else f"{rubric} | persona:{persona_instruction[:40]}"
-        eff_output = target_text if prompt_override is None else f"{target_text}::{prompt_override[:80]}"
+        eff_output = target_text if prompt_override is None else f"{target_text}::{prompt_override}"
         cache_key = self.cache.make_judge_key(
             judge_model=judge_model,
             assertion_kind=spec.kind,
@@ -420,6 +541,7 @@ class JudgeRouter:
             output_text=eff_output,
             context=spec.context,
             threshold=spec.threshold,
+            prompt_variant=prompt_variant,
         )
 
         heavy_model = self.config.providers.judge_heavy_model
@@ -486,11 +608,13 @@ class JudgeRouter:
         )
         score, confidence, reason = _parse_judge_json(resp.content)
         lp_score, lp_conf = (
-            _compute_geval_logprob_score(resp.logprobs)
+            _compute_geval_logprob_score(
+                resp.logprobs, tokens=resp.logprob_tokens, content=resp.content
+            )
             if self.config.economy.use_logprobs
             else (None, None)
         )
-        if lp_conf is not None and not persona_instruction:
+        if lp_conf is not None and lp_score is not None and not persona_instruction:
             confidence = round(0.75 * confidence + 0.25 * lp_conf, 4)
 
         actual_credits = self.billing.compute_tokens_cost(
@@ -732,49 +856,123 @@ class JudgeRouter:
             and (spec.symmetric_pairwise if spec.symmetric_pairwise is not None else econ.symmetric_pairwise)
         )
         if use_bpc and spec.baseline_text is not None:
-            prompt_ab = (
-                f"Compare CANDIDATE A vs CANDIDATE B strictly under RUBRIC. Output JSON "
-                f'{{"evidence": "...", "score": <0.0-1.0 for A>, "confidence": <0-1>}}.\n'
-                f"RUBRIC: {spec.expected}\nINPUT: {spec.case_input}\n"
-                f"CANDIDATE A: {target_text}\nCANDIDATE B: {spec.baseline_text}"
-            )
-            prompt_ba = (
-                f"Compare CANDIDATE A vs CANDIDATE B strictly under RUBRIC. Output JSON "
-                f'{{"evidence": "...", "score": <0.0-1.0 for B>, "confidence": <0-1>}}.\n'
-                f"RUBRIC: {spec.expected}\nINPUT: {spec.case_input}\n"
-                f"CANDIDATE A: {spec.baseline_text}\nCANDIDATE B: {target_text}"
-            )
-            r1, r2 = await asyncio.gather(
-                self._invoke_judge_model(
-                    judge_model=fast_model, spec=spec, case_output=case_output, run_id=run_id, prompt_override=prompt_ab
-                ),
-                self._invoke_judge_model(
-                    judge_model=fast_model, spec=spec, case_output=case_output, run_id=run_id, prompt_override=prompt_ba
-                ),
+            has_tier3 = bool(use_poll and poll_models) or bool(tier3_model and tier3_model.strip())
+            r1, r2, avg_score, pos_flip = await self._run_bpc_pair(
+                judge_model=fast_model,
+                spec=spec,
+                case_output=case_output,
+                run_id=run_id,
+                target_text=target_text,
+                baseline_text=spec.baseline_text,
+                variant_prefix="bpc_t2",
             )
             entries.extend([r1[6], r2[6]])
-            avg_score = round(0.5 * (r1[0] + r2[0]), 4)
-            pos_flip = abs(r1[0] - r2[0]) >= 0.25
-            conf = round(0.5 * (r1[1] + r2[1]) * (0.75 if pos_flip else 1.0), 4)
+            bpc_credits = round(r1[4] + r2[4], 6)
+            bpc_naive = max(r1[5], r2[5])
+            bpc_hit = r1[3] and r2[3]
+
+            if pos_flip:
+                flip_note = f"Symmetric BPC position flip (AB={r1[0]:.2f}, BA={r2[0]:.2f})"
+                if has_tier3:
+                    if use_poll:
+                        t3_score, _t3c, t3_reason, t3_hit, t3_credits, t3_naive, p_entries, p_votes = (
+                            await self._invoke_poll_jury(
+                                panel_models=poll_models, spec=spec, case_output=case_output, run_id=run_id
+                            )
+                        )
+                        entries.extend(p_entries)
+                        t3_lp = None
+                    else:
+                        tr1, tr2, t3_score, _t3_flip = await self._run_bpc_pair(
+                            judge_model=tier3_model,
+                            spec=spec,
+                            case_output=case_output,
+                            run_id=run_id,
+                            target_text=target_text,
+                            baseline_text=spec.baseline_text,
+                            variant_prefix="bpc_t3",
+                        )
+                        entries.extend([tr1[6], tr2[6]])
+                        t3_credits = round(tr1[4] + tr2[4], 6)
+                        t3_naive = max(tr1[5], tr2[5])
+                        t3_hit = tr1[3] and tr2[3]
+                        t3_reason = (
+                            f"Symmetric BPC Tier-3 (AB={tr1[0]:.2f}, BA={tr2[0]:.2f}): {tr1[2]}"
+                        )
+                        t3_lp = tr1[7]
+                        p_votes = []
+                    elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                    t3_pass = t3_score >= spec.threshold
+                    return (
+                        AssertionOutcome(
+                            assertion_id=spec.assertion_id,
+                            name=spec.name,
+                            kind=spec.kind,
+                            passed=t3_pass,
+                            status="passed" if t3_pass else "failed",
+                            score=t3_score,
+                            tier_used=AssertionTier.TIER3_HEAVY_JUDGE,
+                            escalated=True,
+                            escalation_reason=flip_note,
+                            cache_hit=bpc_hit and t3_hit,
+                            expected={"rubric": spec.expected, "threshold": spec.threshold},
+                            actual=t3_score,
+                            reason=t3_reason,
+                            credits_used=round(bpc_credits + t3_credits, 6),
+                            naive_credits=max(bpc_naive, t3_naive),
+                            latency_ms=elapsed_ms,
+                            logprob_score=t3_lp,
+                            panel_votes=p_votes,
+                        ),
+                        entries,
+                    )
+
+                elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                return (
+                    AssertionOutcome(
+                        assertion_id=spec.assertion_id,
+                        name=spec.name,
+                        kind=spec.kind,
+                        passed=False,
+                        status="uncertain",
+                        score=avg_score,
+                        tier_used=AssertionTier.TIER2_FAST_JUDGE,
+                        escalated=False,
+                        escalation_reason=f"{flip_note}; no Tier 3 model configured",
+                        cache_hit=bpc_hit,
+                        expected={"rubric": spec.expected, "threshold": spec.threshold},
+                        actual=avg_score,
+                        reason=f"Uncertain ({flip_note}; no Tier 3 model configured): {r1[2]}",
+                        credits_used=bpc_credits,
+                        naive_credits=bpc_naive,
+                        latency_ms=elapsed_ms,
+                        logprob_score=r1[7],
+                    ),
+                    entries,
+                )
+
+            conf = round(0.5 * (r1[1] + r2[1]), 4)
             reason = (
-                f"Symmetric BPC (AB={r1[0]:.2f}, BA={r2[0]:.2f}, conf={conf:.2f}, flip={pos_flip}): {r1[2]}"
+                f"Symmetric BPC (AB={r1[0]:.2f}, BA={r2[0]:.2f}, conf={conf:.2f}, flip=False): {r1[2]}"
             )
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            bpc_pass = avg_score >= spec.threshold
             return (
                 AssertionOutcome(
                     assertion_id=spec.assertion_id,
                     name=spec.name,
                     kind=spec.kind,
-                    passed=avg_score >= spec.threshold,
+                    passed=bpc_pass,
+                    status="passed" if bpc_pass else "failed",
                     score=avg_score,
                     tier_used=AssertionTier.TIER2_FAST_JUDGE,
                     escalated=False,
-                    cache_hit=r1[3] and r2[3],
+                    cache_hit=bpc_hit,
                     expected={"rubric": spec.expected, "threshold": spec.threshold},
                     actual=avg_score,
                     reason=reason,
-                    credits_used=round(r1[4] + r2[4], 6),
-                    naive_credits=max(r1[5], r2[5]),
+                    credits_used=bpc_credits,
+                    naive_credits=bpc_naive,
                     latency_ms=elapsed_ms,
                     logprob_score=r1[7],
                 ),

@@ -12,10 +12,22 @@ It brings `pytest` ergonomics, `git diff`-style regression gating, **SHA-256 con
 
 ---
 
+## Public Benchmark Status ([`benchmarks/RESULTS.md`](benchmarks/RESULTS.md))
+
+> **On these two public sets, with Qwen2.5 3B and 7B giving verdict-only answers, we found no evidence that cheap-first judging keeps accuracy.**
+
+Under the pre-registered protocol ([`benchmarks/PROTOCOL.md`](benchmarks/PROTOCOL.md)), both public Dev tracks hit `STOP_BELOW_CHANCE` and **both held-out Test splits remain closed**:
+
+- **`JudgeBench` Dev v2 (`120` pairs, `90` clusters):** `Qwen2.5-7B-Instruct` scored **`35/120` (`29.17%`, 95% CI `[20.97%, 37.39%]`)** both-order accuracy (lower CI `<= 25%` chance gate -> stopped); `Qwen2.5-3B-Instruct` scored **`4/120` (`3.33%`, `[0.81%, 6.78%]`)** with `105/120` `SECOND` picks in both orders (`103/120` same-position).
+- **`RAGTruth` Dev (`36` docs / `213` clean rows):** `Qwen2.5-7B-Instruct` scored **`55.09%`** (`[50.72%, 60.00%]`) Balanced Accuracy (lower CI `<= 55%` -> stopped, `18/93` unsupported caught vs. standalone `MiniCheck-Flan-T5-Large` **`69.66%`**, `[62.46%, 75.90%]`, catching `73/93`).
+- Full tables, Run 1 vs. Run 2 fault audits, and offline table-rebuild script: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md) & [`benchmarks/rebuild_results.py`](benchmarks/rebuild_results.py).
+
+---
+
 ## Who Is `kalpa` For?
 
 - **AI & Agent Engineers** shipping multi-step tool-calling workflows who need `pytest`-style assertions on both final answers *and* intermediate tool spans (`@trace_span`).
-- **Platform & FinOps Teams** cutting LLM-as-a-judge CI costs without sacrificing accuracy on nuanced edge cases.
+- **Platform & FinOps Teams** routing deterministic checks, local NLI verifiers, and LLM judges under configurable escalation budgets.
 - **Compliance & Release Engineering** requiring tamper-evident, reproducible evaluation receipts (`kalpa attest`) on every pull request.
 
 ### How `kalpa` Compares
@@ -50,15 +62,15 @@ All numbers below are directly reproducible in <3 seconds with zero API keys usi
 
 To test real inference pipelines ahead of full public human-labeled benchmarks, we executed two small pilot suites using [`cross-encoder/nli-deberta-v3-small`](src/kalpa/economy/grounding.py) (Tier 1.5 local neural NLI) and [`benchmarks/kaggle/run_kalpa_gpu.py`](benchmarks/kaggle/run_kalpa_gpu.py):
 
-- **Kaggle `Tesla T4` GPU — Cold-Cache Primary Result (`38.3%` modeled cost reduction):** Across `30` synthetic cases constructed from **`5` prompt templates with `60%` deliberate repeats** (`Qwen/Qwen2.5-1.5B-Instruct` agent/Tier-2 judge → `Qwen/Qwen2.5-3B-Instruct` Tier-3 judge):
-  - **Cold cache, Peak `1.0x` (`Strategy B` vs. `Strategy A` Naive Tier-3 Peak):** Modeled credits dropped from `3.6991` to `2.2837` (**`38.3%` cost reduction**, `0/78` cache hits, `0.0%` `[0.0%, 4.7%]`; `289.2s` vs. `363.8s`).
+- **Kaggle `Tesla T4` GPU — Cold-Cache Primary Result (`38.3%` modeled cost reduction, synthetic cases):** Across `30` synthetic cases constructed from **`5` prompt templates with `60%` deliberate repeats** (`Qwen/Qwen2.5-1.5B-Instruct` agent/Tier-2 judge → `Qwen/Qwen2.5-3B-Instruct` Tier-3 judge):
+  - **Cold cache, Peak `1.0x` (`Strategy B` vs. `Strategy A` Naive Tier-3 Peak):** Modeled credits on these `30` synthetic cases dropped from `3.6991` to `2.2837` (**`38.3%` modeled cost reduction on synthetic cases**, `0/78` cache hits, `0.0%` `[0.0%, 4.7%]`; `289.2s` vs. `363.8s`).
   - **Verdict agreement (no human labels):** Without human ground-truth labels on those `30` synthetic cases, `Strategy B` passed `14/30` (`46.7%`, 95% Wilson CI `[30.2%, 63.9%]`) and `Strategy A` passed `22/30` (`73.3%`, `[55.6%, 85.8%]`), yielding **`22/30` (`73.3%`, 95% CI `[55.6%, 85.8%]`) agreement** between tiered and naive verdicts.
   - **Separate caching & off-peak sensitivity (`Strategy C` & `Strategy D`):** Exploiting the deliberate `60%` template repeats via SHA-256 caching (`47/78` hits = `60.3%`, 95% CI `[49.2%, 70.4%]`) reduced modeled Peak credits to `0.9026 / 3.6991` (`75.6%` reduction; `115.7s` vs. `363.8s`). Applying Kalpa's **`0.5x` off-peak billing assumption** (an accounting assumption in [`billing.py`](src/kalpa/economy/billing.py), **not** a rate charged by Kaggle's GPU) yields `0.4513 / 3.6991` (`87.8%` modeled reduction; `115.9s`).
 
 | Strategy (30 synthetic cases from 5 templates, 60% repeats) | Pass Count (95% CI) | Agreement vs. Naive (95% CI) | T1 / T1.5 / T2 / T3 | Cache Hits (95% CI) | Modeled Credits | Wall Time |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: |
 | `A. Naive` (Uncached Tier-3 3B Peak) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `30/30` (`100.0%`, `[88.6%, 100.0%]`) | `0 / 0 / 0 / 60` | `0/90` (`0.0%`, `[0.0%, 4.1%]`) | `3.6991` | `363.8s` |
-| `B. Kalpa Tiered` (**Cold Cache, Peak `1.0x`**) | `14/30` (`46.7%`, `[30.2%, 63.9%]`) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `60 / 0 / 12 / 18` | `0/78` (`0.0%`, `[0.0%, 4.7%]`) | **`2.2837`** (**`-38.3%`**) | `289.2s` |
+| `B. Kalpa Tiered` (**Cold Cache, Peak `1.0x`**) | `14/30` (`46.7%`, `[30.2%, 63.9%]`) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `60 / 0 / 12 / 18` | `0/78` (`0.0%`, `[0.0%, 4.7%]`) | **`2.2837`** (**`-38.3%` modeled cost, synthetic cases**) | `289.2s` |
 | `C. Kalpa Tiered + Cache` (Peak `1.0x`, repeats) | `14/30` (`46.7%`, `[30.2%, 63.9%]`) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `60 / 0 / 12 / 18` | `47/78` (`60.3%`, `[49.2%, 70.4%]`) | `0.9026` (`-75.6%`) | `115.7s` |
 | `D. Kalpa + Cache + Assumed 0.5x Off-Peak` | `14/30` (`46.7%`, `[30.2%, 63.9%]`) | `22/30` (`73.3%`, `[55.6%, 85.8%]`) | `60 / 0 / 12 / 18` | `47/78` (`60.3%`, `[49.2%, 70.4%]`) | `0.4513` (`-87.8%` assumed) | `115.9s` |
 

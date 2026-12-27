@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now_iso() -> str:
@@ -43,6 +43,7 @@ class ModelResponse(BaseModel):
     latency_ms: float = 0.0
     cache_hit: bool = False
     logprobs: list[dict[str, float]] = Field(default_factory=list)
+    logprob_tokens: list[str] = Field(default_factory=list)
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -99,6 +100,7 @@ class AssertionOutcome(BaseModel):
     name: str
     kind: str
     passed: bool
+    status: Literal["passed", "failed", "uncertain"] = "passed"
     score: float = Field(ge=0.0, le=1.0)
     tier_used: AssertionTier
     escalated: bool = False
@@ -112,6 +114,20 @@ class AssertionOutcome(BaseModel):
     latency_ms: float = 0.0
     logprob_score: float | None = None
     panel_votes: list[dict[str, Any]] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_status_from_passed(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("status") is None:
+            data = dict(data)
+            data["status"] = "passed" if data.get("passed", True) else "failed"
+        return data
+
+    @model_validator(mode="after")
+    def _sync_uncertain_passed(self) -> AssertionOutcome:
+        if self.status == "uncertain":
+            self.passed = False
+        return self
 
 
 class TraceDiagnostic(BaseModel):
@@ -233,6 +249,7 @@ class CaseStatus(StrEnum):
 
     PASSED = "passed"
     FAILED = "failed"
+    UNCERTAIN = "uncertain"
     ERROR = "error"
 
 

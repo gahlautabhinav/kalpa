@@ -705,6 +705,8 @@ class EvalRunner:
         executed_trials = len(trial_results)
         passed_cnt = sum(1 for r in trial_results if r.status == CaseStatus.PASSED)
         has_error = any(r.status == CaseStatus.ERROR for r in trial_results)
+        has_failed = any(r.status == CaseStatus.FAILED for r in trial_results)
+        has_uncertain = any(r.status == CaseStatus.UNCERTAIN for r in trial_results)
         p_hat_k = (
             pass_hat_k(executed_trials, passed_cnt, executed_trials)
             if not early_stopped or target_reliability >= 0.999
@@ -723,13 +725,19 @@ class EvalRunner:
         if has_error and passed_cnt == 0:
             status = CaseStatus.ERROR
         elif target_reliability >= 0.999:
-            status = CaseStatus.PASSED if passed_cnt == executed_trials else CaseStatus.FAILED
+            if passed_cnt == executed_trials:
+                status = CaseStatus.PASSED
+            elif has_uncertain and not has_failed:
+                status = CaseStatus.UNCERTAIN
+            else:
+                status = CaseStatus.FAILED
         else:
-            status = (
-                CaseStatus.PASSED
-                if (passed_cnt / executed_trials) >= target_reliability
-                else CaseStatus.FAILED
-            )
+            if (passed_cnt / executed_trials) >= target_reliability:
+                status = CaseStatus.PASSED
+            elif has_uncertain and not has_failed:
+                status = CaseStatus.UNCERTAIN
+            else:
+                status = CaseStatus.FAILED
         agg_usage = TokenUsage(
             prompt_tokens=sum(r.token_usage.prompt_tokens for r in trial_results),
             completion_tokens=sum(r.token_usage.completion_tokens for r in trial_results),
@@ -848,8 +856,14 @@ class EvalRunner:
             status = CaseStatus.PASSED
             score = 1.0
         else:
-            all_passed = all(o.passed for o in outcomes)
-            status = CaseStatus.PASSED if all_passed else CaseStatus.FAILED
+            has_uncertain_outcome = any(o.status == "uncertain" for o in outcomes)
+            has_failed_outcome = any(not o.passed and o.status != "uncertain" for o in outcomes)
+            if has_failed_outcome:
+                status = CaseStatus.FAILED
+            elif has_uncertain_outcome:
+                status = CaseStatus.UNCERTAIN
+            else:
+                status = CaseStatus.PASSED
             score = round(sum(o.score for o in outcomes) / len(outcomes), 4)
 
         return (

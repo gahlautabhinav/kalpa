@@ -65,21 +65,23 @@ class ContentAddressableCache:
         output_text: str,
         context: str = "",
         threshold: float = 0.7,
+        prompt_variant: str = "",
     ) -> str:
-        """Build canonical SHA-256 key for a semantic judge evaluation."""
-        return canonical_sha256(
-            {
-                "v": 1,
-                "kind": "judge",
-                "judge_model": judge_model,
-                "assertion_kind": assertion_kind,
-                "rubric": rubric,
-                "case_input": case_input,
-                "output_text": output_text,
-                "context": context,
-                "threshold": round(threshold, 6),
-            }
-        )
+        """Build canonical SHA-256 key (v2) for a semantic judge evaluation."""
+        payload: dict[str, Any] = {
+            "v": 2,
+            "kind": "judge",
+            "judge_model": judge_model,
+            "assertion_kind": assertion_kind,
+            "rubric": rubric,
+            "case_input": case_input,
+            "output_text": output_text,
+            "context": context,
+            "threshold": round(threshold, 6),
+        }
+        if prompt_variant:
+            payload["prompt_variant"] = prompt_variant
+        return canonical_sha256(payload)
 
     def get_model_response(self, cache_key: str) -> ModelResponse | None:
         """Return a cached ModelResponse if present, updating hit metrics."""

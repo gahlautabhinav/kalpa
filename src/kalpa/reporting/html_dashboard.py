@@ -93,7 +93,8 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
                     else ("T2 Fast Judge" if a.tier_used == AssertionTier.TIER2_FAST_JUDGE else "T3 Heavy Judge")
                 )
             )
-            a_cls = "pill-pass" if a.passed else "pill-fail"
+            a_cls = "pill-pass" if a.passed else ("pill-esc" if a.status == "uncertain" else "pill-fail")
+            a_lbl = "PASS" if a.passed else ("UNCERTAIN" if a.status == "uncertain" else "FAIL")
             esc_html = (
                 f'<span class="pill pill-esc">ESCALATED: {_esc(a.escalation_reason)}</span>'
                 if a.escalated
@@ -106,7 +107,7 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
                 f"""
                 <tr>
                   <td><strong>{_esc(a.name)}</strong></td>
-                  <td><span class="pill {a_cls}">{"PASS" if a.passed else "FAIL"}</span></td>
+                  <td><span class="pill {a_cls}">{a_lbl}</span></td>
                   <td>{a.score:.3f}</td>
                   <td><span class="pill pill-tier">{_esc(tier_short)}</span> {esc_html} {cache_html}</td>
                   <td>{a.credits_used:.4f} <span class="muted">(naive {a.naive_credits:.4f})</span></td>
@@ -140,7 +141,7 @@ Outputs: {_esc(json.dumps(sp.outputs, indent=2, default=str))}</pre>
                      data-search="{_esc((res.case_id + ' ' + res.test_name + ' ' + res.output).lower())}">
               <div class="case-header" onclick="toggleCase(this)">
                 <div class="case-title">
-                  <span class="pill {"pill-pass" if res.status == CaseStatus.PASSED else "pill-fail"}">{badge_label}</span>
+                  <span class="pill {"pill-pass" if res.status == CaseStatus.PASSED else ("pill-esc" if res.status == CaseStatus.UNCERTAIN else "pill-fail")}">{badge_label}</span>
                   <strong>{_esc(res.case_id)}</strong>
                   <span class="muted">{_esc(res.test_name)}</span>
                   {"<span class='pill pill-esc'>ESCALATED</span>" if has_escalation else ""}

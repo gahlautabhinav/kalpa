@@ -442,15 +442,53 @@ class MockProvider:
         }
         content = json.dumps(payload, sort_keys=True)
         completion_tokens = _estimate_tokens(content) + (35 if heavy else 15)
-        # Emit calibrated token probability mass around the integer 1..5 anchor for G-Eval
-        raw_5 = 1.0 + 4.0 * score
-        lo = max(1, min(5, int(raw_5)))
-        hi = max(1, min(5, lo + 1))
-        frac = max(0.0, min(1.0, raw_5 - lo))
-        lp_dist = {str(lo): round(1.0 - frac, 4)} if lo == hi else {
-            str(lo): round(1.0 - frac, 4),
-            str(hi): round(frac, 4),
-        }
+        # Emit realistic full-reply token sequence and top-k logprobs anchored on the score field
+        lp_tokens: list[str] = []
+        lp_dists: list[dict[str, float]] = []
+
+        def _append_plain(chunk: str) -> None:
+            for tok in re.findall(r"0\.|\d+|[A-Za-z_]+|\s+|.", chunk):
+                lp_tokens.append(tok)
+                alt = " " if tok != " " else "."
+                lp_dists.append({tok: 0.96, alt: 0.04})
+
+        m_score = re.search(r'("score"\s*:\s*)(-?\d+(?:\.\d+)?)', content)
+        if m_score:
+            _append_plain(content[: m_score.start(2)])
+            score_str = m_score.group(2)
+            primary_w = max(0.35, min(0.95, confidence))
+            if score_str.startswith("0.") and len(score_str) > 2:
+                lp_tokens.append("0.")
+                lp_dists.append({"0.": 0.98, "1.": 0.02})
+                frac_tok = score_str[2:]
+                cand_toks = [frac_tok]
+                for delta in (-0.05, 0.05, -0.10, 0.10):
+                    cand_v = max(0.01, min(0.99, round(score + delta, 2)))
+                    ct = f"{cand_v:.2f}"[2:]
+                    if ct not in cand_toks:
+                        cand_toks.append(ct)
+                rem = max(0.0, 1.0 - primary_w)
+                n_alt = max(1, len(cand_toks) - 1)
+                dist = {frac_tok: round(primary_w, 4)}
+                for ct in cand_toks[1:]:
+                    dist[ct] = round(rem / n_alt, 4)
+                lp_tokens.append(frac_tok)
+                lp_dists.append(dist)
+            elif "." in score_str:
+                int_tok, dot_rest = score_str.split(".", 1)
+                alt_int = "0" if int_tok == "1" else "1"
+                lp_tokens.append(int_tok)
+                lp_dists.append({int_tok: round(primary_w, 4), alt_int: round(1.0 - primary_w, 4)})
+                lp_tokens.append(f".{dot_rest}")
+                lp_dists.append({f".{dot_rest}": 0.99, ".5": 0.01})
+            else:
+                alt_int = "0" if score_str == "1" else "1"
+                lp_tokens.append(score_str)
+                lp_dists.append({score_str: round(primary_w, 4), alt_int: round(1.0 - primary_w, 4)})
+            _append_plain(content[m_score.end(2) :])
+        else:
+            _append_plain(content)
+
         return ModelResponse(
             content=content,
             model=model,
@@ -463,7 +501,8 @@ class MockProvider:
                 total_tokens=prompt_tokens + completion_tokens,
             ),
             latency_ms=42.0 if heavy else 12.0,
-            logprobs=[lp_dist],
+            logprobs=lp_dists,
+            logprob_tokens=lp_tokens,
         )
 
     def _rag_agent(

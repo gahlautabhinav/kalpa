@@ -227,6 +227,7 @@ class OpenAICompatProvider:
         total_tokens = int(usage_raw.get("total_tokens", prompt_tokens + completion_tokens))
 
         parsed_logprobs: list[dict[str, float]] = []
+        parsed_logprob_tokens: list[str] = []
         raw_lp = (choices[0].get("logprobs") or {}) if isinstance(choices[0], dict) else {}
         for tok_entry in raw_lp.get("content") or []:
             if not isinstance(tok_entry, dict):
@@ -239,6 +240,7 @@ class OpenAICompatProvider:
                     dist[str(candidate["token"])] = round(math.exp(float(candidate["logprob"])), 6)
             if dist:
                 parsed_logprobs.append(dist)
+                parsed_logprob_tokens.append(str(tok_entry.get("token") or ""))
 
         return ModelResponse(
             content=content,
@@ -253,6 +255,7 @@ class OpenAICompatProvider:
             ),
             latency_ms=round(latency_ms, 2),
             logprobs=parsed_logprobs,
+            logprob_tokens=parsed_logprob_tokens if all(t != "" for t in parsed_logprob_tokens) else [],
             raw=data,
         )
 

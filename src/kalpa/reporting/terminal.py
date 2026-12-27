@@ -161,6 +161,8 @@ def render_run_report(run: EvalRun, *, console: Console | None = None) -> None:
     for res in run.results:
         if res.status == CaseStatus.PASSED:
             status_str = "[bold green]PASS[/bold green]"
+        elif res.status == CaseStatus.UNCERTAIN:
+            status_str = "[bold yellow]UNCERTAIN[/bold yellow]"
         elif res.status == CaseStatus.FAILED:
             status_str = "[bold red]FAIL[/bold red]"
         else:
